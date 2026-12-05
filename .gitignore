@@ -1,0 +1,11 @@
+.env
+settings.json
+__pycache__/
+*.py[cod]
+dist/
+build/
+dist/
+build/
+
+dist/
+build/

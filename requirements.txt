@@ -1,0 +1,10 @@
+requests
+pyautogui
+Pillow
+numpy
+sounddevice
+pywebview
+pyttsx3
+SpeechRecognition
+pocketsphinx
+python-dotenv

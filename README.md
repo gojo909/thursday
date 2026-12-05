@@ -1,0 +1,259 @@
+# THURSDAY 2.0
+
+THURSDAY is a Windows desktop AI assistant with voice input, chat, local commands, a screenshot-based desktop agent, a themed HUD, and a Dynamic Island task indicator.
+
+## Features
+
+### Conversation and command routing
+
+- One chat box for questions, conversation, and desktop commands.
+- Automatic CHAT vs COMMAND classification with offline rules first and an optional small-model tie-break.
+- Explicit prefixes: `chat: ...`, `ask: ...`, `do: ...`, `cmd: ...`.
+- The selected command/chat mode can be forced from the composer.
+- Chat messages have copy buttons.
+- Voice input does not require a wake word. Speak naturally when listening is enabled.
+- Empty audio, common filler sounds, ASR noise phrases, and vague one-word actions are ignored before they can start a task.
+
+### Voice
+
+- Always-on listening is enabled by default for new installations.
+- The main `LISTEN / OFF` button changes the microphone state immediately.
+- The Dynamic Island has its own immediate `MIC ON / MIC OFF` control.
+- Voice recognition can use local Windows recognition or an AI speech-to-text model.
+- Available AI speech-to-text models are shown in Settings → Voice when the provider key is available:
+  - Groq `whisper-large-v3`
+  - Groq `whisper-large-v3-turbo`
+- AI transcription receives raw microphone audio, then the transcript is sent through the normal local-brain and chat/command routing pipeline.
+- Text-to-speech uses OpenAI TTS in Auto mode when available, with Windows SAPI as the fallback. Local mode uses the selected Windows voice.
+- Closing Thursday or stopping speech clears queued/current speech.
+
+### Local brain
+
+The local brain handles many actions without an AI call, including:
+
+- Time, date, weather, battery, system information, IP/Wi-Fi information, and volume control.
+- Timers, reminders, dice/coin/random-number utilities, password generation, and clipboard actions.
+- Opening applications, files, folders, and websites.
+- Browser, YouTube, Google, Spotify, and e-mail workflows.
+- Task panel, Settings, Library, screenshot, and window controls.
+- Device app/file indexing and the App & file Library.
+- E-mail setup and sending through Formspree.
+- Web-search-style knowledge requests routed through the configured API instead of Wikipedia.
+
+### Desktop agent
+
+- Takes screenshots and uses a vision-capable model to plan desktop actions.
+- Can open apps, click, type, scroll, drag, switch windows, browse, and control media.
+- Optional DeepSeek cursor refinement can improve click targeting.
+- Dry run mode previews actions without performing them.
+- Destructive actions are blocked unless `Allow destructive actions` is enabled.
+- STOP button, emergency mouse-to-top-left failsafe, and task stop handling are included.
+- The task panel shows steps, logs, screenshots, and progress.
+
+### Windows and Dynamic Island
+
+- Thursday can rearrange windows on startup if enabled.
+- During tasks it can minimize Thursday and all other open apps for a clean desktop screenshot.
+- Original window positions and sizes are restored after the task.
+- The most recently opened task window can be brought to the top.
+- The Dynamic Island appears at the top of the screen when Thursday is minimized. It shows:
+  - `TASK STARTED`
+  - Current task step and progress
+  - Completion and error states
+  - Microphone ON/OFF state and control
+- `Show Dynamic Island when Thursday is minimized` is enabled by default and can be changed in Settings → Windows.
+- The pin button can keep Thursday above other windows; pinning is off by default.
+
+### Appearance
+
+- Themes: Arc Reactor, Carbon, Iron, Stealth, War Machine, Hologram, and Ember.
+- Animated glowing Thursday core.
+- Optional live screen-feed stage.
+- Responsive hover, focus, active, loading, speaking, listening, and task animations.
+- Boot/loading animation and optional robotic sounds.
+
+## Project files
+
+| File | Purpose |
+|---|---|
+| `server.py` | HTTP backend, event bus, settings, voice routing, Dynamic Island, windows, and agent lifecycle |
+| `agent.py` | Provider integrations, model lists, screenshots, desktop tools, chat, and Groq transcription |
+| `intent.py` | CHAT vs COMMAND classification |
+| `local_brain.py` | Offline/local commands, browser workflows, library, weather, e-mail, and API search callback |
+| `voice.py` | Microphone capture, local Windows voice, TTS queue, chimes, and STT integration |
+| `ui/Thursday.html` | Main HUD markup |
+| `ui/Thursday.css` | Main HUD themes and animations |
+| `ui/Thursday.js` | Main HUD behavior and API client |
+| `ui/island.html` | Dynamic Island markup |
+| `ui/island.css` | Dynamic Island styling and animation |
+| `ui/island.js` | Dynamic Island polling, progress, and microphone control |
+| `settings.json` | Persisted user settings |
+| `.env` | API keys and optional provider configuration |
+| `requirements.txt` | Python dependencies |
+| `run_thursday.bat` | Dependency check and launcher |
+| `build_exe.py` / `Thursday.spec` | PyInstaller build support |
+| `assets/Thursday_logo.png` / `Thursday_icon.ico` | Application artwork and executable icon |
+
+## Requirements
+
+- Windows 10 or Windows 11.
+- Python 3.11 or 3.12 recommended.
+- A working microphone for voice input.
+- WebView2 Runtime for the native app window. If WebView2 is unavailable, use `--browser`.
+- Internet access for hosted API providers, web search, weather, and hosted speech-to-text.
+- An API key is not required for local-brain commands, local Windows voice, or a configured local model.
+
+## Install dependencies
+
+### Recommended: virtual environment
+
+From PowerShell in this folder:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+If PowerShell blocks activation, run:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+The required libraries are:
+
+```text
+requests pyautogui Pillow numpy sounddevice pywebview pyttsx3
+SpeechRecognition pocketsphinx python-dotenv
+```
+
+`pocketsphinx` is optional for fully offline recognition. The launcher and `server.py` install missing packages automatically when possible.
+
+### Quick launcher
+
+Double-click `run_thursday.bat`, or run:
+
+```powershell
+.\run_thursday.bat
+```
+
+## API keys
+
+Create a file named `.env` beside `server.py`:
+
+```dotenv
+GROQ_API_KEY=your_groq_key
+OPENAI_API_KEY=your_openai_key
+DEEPSEEK_API_KEY=your_deepseek_key
+GEMINI_API_KEY=your_gemini_key
+XAI_API_KEY=your_xai_key
+```
+
+Only add the providers you use. Never commit `.env` or share it publicly.
+
+Provider roles are:
+
+| Provider | Used for |
+|---|---|
+| Groq | Fast chat, intent tie-break, and Whisper speech-to-text |
+| OpenAI | Chat/agent fallback and OpenAI TTS |
+| Gemini | Vision desktop-agent models when available |
+| DeepSeek | Cursor refinement and optional chat/agent fallback |
+| xAI Grok | Optional chat/agent provider |
+| Local | Ollama or LM Studio through an OpenAI-compatible endpoint |
+
+Keys can also be entered in Settings → Models → API keys. Thursday stores entered keys in `settings.json` and updates `.env` for the provider. Treat `settings.json` as sensitive if it contains a key.
+
+For AI voice transcription, add a valid `GROQ_API_KEY`, restart or reload the app, then choose a Groq Whisper model in Settings → Voice → Speech-to-text model.
+
+## Run
+
+```powershell
+# Native Thursday window
+python server.py
+
+# Browser fallback
+python server.py --browser
+
+# Optional custom port
+python server.py --port 8756
+```
+
+The backend serves the HUD on `http://127.0.0.1:<port>/`.
+
+## Build `Thursday.exe`
+
+The build script checks for Groq, OpenAI, and DeepSeek keys by default because the packaged configuration is designed for the specialist provider stack.
+
+```powershell
+python -m pip install pyinstaller
+python build_exe.py
+```
+
+If you intentionally want to build without all specialist keys:
+
+```powershell
+python build_exe.py --force
+```
+
+The script:
+
+1. Generates the multi-size `Thursday_icon.ico` from `assets/Thursday_logo.png`.
+2. Builds `dist/Thursday.exe` with PyInstaller.
+3. Copies the executable, `.env`, and `settings.json` to the Desktop.
+4. Creates a `THURSDAY.lnk` shortcut using the Thursday icon.
+
+Keep `.env` beside the built executable so hosted providers work after deployment.
+
+## Important settings
+
+Settings are persisted in `settings.json` and can be changed in the HUD.
+
+- `autolisten`: microphone listening on/off; enabled by default for new installs.
+- `voice_model`: `local:windows` or a selected AI STT model such as `groq:whisper-large-v3-turbo`.
+- `show_island_when_minimized`: Dynamic Island visibility; enabled by default.
+- `tts`: speak replies on/off.
+- `tts_engine`: `auto` or `local`.
+- `mode`: `auto`, `chat`, or `command`.
+- `steps`: agent step limit; `0` means unlimited until the safety cap.
+- `dry`: preview agent actions without executing them.
+- `allow_destructive`: allow actions such as delete, payment, or sending.
+- `minimize_on_run`: minimize Thursday during an agent task.
+- `minimize_all_on_run`: minimize other visible apps before screenshots.
+- `restore_windows_after`: restore saved window positions and sizes.
+- `always_on_top`: keep Thursday above other windows; off by default.
+- `theme`: current visual theme.
+- `hud_visual`: `animation` or `video` screen-feed stage.
+
+## Troubleshooting
+
+### Voice does not transcribe
+
+1. Confirm Windows has a microphone input selected and permission is enabled.
+2. Confirm `sounddevice`, `numpy`, and `SpeechRecognition` are installed.
+3. For AI transcription, add `GROQ_API_KEY` and select a Groq Whisper model.
+4. For local recognition, select `Windows / local recognition`.
+5. Run `python voice.py` for a basic backend availability check.
+
+### The native window does not open
+
+Install WebView2 Runtime, then run:
+
+```powershell
+python server.py --browser
+```
+
+### API errors
+
+Check the provider key name, provider quota, internet connection, and selected model. The HUD reports offline, missing-key, rate-limit, and rejected-key states.
+
+### Thursday responds to background noise
+
+The voice router ignores empty transcripts, filler sounds, common ASR noise phrases, repeated single-word noise, and targetless one-word actions. If a phrase is still misrecognized, select a stronger AI speech-to-text model or turn listening off with the main `LISTEN` button or Dynamic Island `MIC` button.
+
+## Safety
+
+Use `dry` mode while testing. Keep `allow_destructive` off unless required. Do not place real API keys in source files, screenshots, chat messages, or version control. Use the STOP button or move the mouse to the top-left corner to interrupt a running desktop task.

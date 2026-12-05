@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THURSDAY</title>
+<link rel="stylesheet" href="Thursday.css">
+</head>
+<body data-theme="arc">
+
+<!-- ═══════════════ BOOT / LOADING SCREEN (0.6 s, robotic sounds) ═══════════════ -->
+<div id="boot" class="boot">
+  <div class="boot-core">
+    <div class="boot-ring r1"></div>
+    <div class="boot-ring r2"></div>
+    <div class="boot-ring r3"></div>
+    <div class="boot-dot"></div>
+  </div>
+  <div class="boot-label">INITIALISING&nbsp;THURSDAY</div>
+  <div class="boot-sub" id="bootSub">calibrating voice systems…</div>
+</div>
+
+<!-- offline banner: backend not connected -->
+<div id="offlineBanner" class="offline hidden">
+  <span class="off-dot"></span> BACKEND NOT CONNECTED — retrying… local failsafes active
+</div>
+
+<div class="app" id="app">
+
+  <!-- ═══════════════ LEFT SIDEBAR (Claude style) ═══════════════ -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-head">
+      <div class="logo-mark"><i></i></div>
+      <div class="logo-txt">THURSDAY <span>2.0</span></div>
+    </div>
+
+    <section class="mission-card">
+      <div class="hud-label">MISSION DIRECTIVE</div>
+      <p>Give Thursday a task, question, or command. The system is ready.</p>
+      <div class="mission-state"><span class="mission-dot"></span><span>THURSDAY ONLINE</span></div>
+    </section>
+
+    <button class="sb-new" id="btnNew">＋ New session</button>
+
+    <nav class="sb-nav">
+      <button class="sb-item active" data-nav="chat">✦ Conversation</button>
+      <button class="sb-item" data-nav="tasks">▤ Task panel</button>
+      <button class="sb-item" data-nav="library">▦ App &amp; file library</button>
+    </nav>
+  </aside>
+
+  <!-- ═══════════════ MAIN COLUMN ═══════════════ -->
+  <main class="main">
+    <header class="topbar">
+      <button id="btnSide" class="tb-btn" title="Toggle sidebar">☰</button>
+      <div class="chip status" id="chipStatus">BOOTING</div>
+      <div class="chip mode" id="chipMode">AUTO</div>
+      <div class="spacer"></div>
+      <span class="top-err hidden" id="topErr">⚠</span>
+      <button id="btnPin" class="tb-btn" title="Pin window on top">📌</button>
+      <button id="btnPanel" class="tb-btn" title="Task panel (side)">▤</button>
+      <button id="btnListen" class="tb-btn listen on" title="Toggle always-on voice listening" aria-pressed="true">🎙 LISTEN</button>
+      <button id="btnSettingsTop" class="tb-btn tb-settings" title="Open settings">⚙ Settings</button>
+    </header>
+
+    <section class="workarea">
+      <!-- conversation view -->
+      <div class="view view-chat" id="viewChat">
+        <div class="convo" id="convo">
+          <div class="convo-scroll" id="convoScroll">
+            <div class="greet" id="greet">
+              <div class="viz viz-mini" id="vizGreet">
+                <canvas class="viz-canvas" aria-label="Thursday particle orb"></canvas>
+              </div>
+              <h1 id="greetTitle">Good evening.</h1>
+              <p id="greetSub">At your service — type below, or speak naturally.</p>
+            </div>
+            <div class="msgs" id="msgs"></div>
+          </div>
+        </div>
+
+        <footer class="composer">
+          <div class="inputwrap" id="inputwrap">
+            <div class="intent-badge hidden" id="intentBadge">CHAT</div>
+            <select id="modeSel" title="Force the mode, or let Thursday classify">
+              <option value="auto">Auto</option>
+              <option value="chat">Chat</option>
+              <option value="command">Command</option>
+            </select>
+            <textarea id="inp" rows="1" placeholder="Message THURSDAY…"></textarea>
+            <button id="btnSend" class="send" title="Send">➤</button>
+            <button id="btnStop" class="stop hidden" title="Stop the task">■</button>
+          </div>
+          <div class="hint">Enter sends · Shift+Enter newline · “do:” forces a command · “chat:” forces conversation · speak naturally</div>
+        </footer>
+      </div>
+
+      <!-- library view -->
+      <div class="view view-library hidden" id="viewLibrary">
+        <div class="lib-head">
+          <h2>App &amp; file library</h2>
+          <span id="libMeta">not scanned yet</span>
+          <div class="spacer"></div>
+          <button class="mini-btn" id="btnLibScan">↻ Scan device</button>
+          <button class="mini-btn" id="btnLibClose">✕ Close</button>
+        </div>
+        <input id="libSearch" class="lib-search" placeholder="Search apps and files…">
+        <div class="lib-cols">
+          <div class="lib-col">
+            <h3>Apps &amp; shortcuts <span id="libCountApps"></span></h3>
+            <div class="lib-list" id="libApps"></div>
+          </div>
+          <div class="lib-col">
+            <h3>Files <span id="libCountFiles"></span></h3>
+            <div class="lib-list" id="libFiles"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══════════════ RIGHT HUD STATUS RAIL ═══════════════ -->
+  <aside class="hud-rail" id="hudRail">
+    <section class="rail-card">
+      <div class="hud-label">THURSDAY</div>
+      <p>Welcome back. Thursday is standing by for your next instruction.</p>
+    </section>
+    <section class="rail-card rail-status-card">
+      <div class="hud-label">STATUS</div>
+      <div class="rail-status"><span class="rail-status-dot"></span>SYSTEMS NOMINAL</div>
+      <div class="rail-status-sub">VOICE · LOCAL BRAIN · HUD</div>
+    </section>
+  </aside>
+
+  <!-- ═══════════════ RIGHT TASK PANEL (side, opens on request) ═══════════════ -->
+  <aside class="panel hidden" id="panel">
+    <header class="panel-head">
+      <span>TASK EXECUTION</span>
+      <div class="spacer"></div>
+      <button id="btnPanelClear" class="mini-btn" title="Clear">⌫</button>
+      <button id="btnPanelClose" class="mini-btn" title="Close">✕</button>
+    </header>
+    <div class="panel-steps" id="steps"></div>
+    <div class="panel-logs" id="logs"></div>
+    <div class="panel-shot">
+      <div class="shot-label">last screen capture</div>
+      <img id="shotImg" alt="screen capture">
+    </div>
+  </aside>
+
+  <!-- ═══════════════ SETTINGS MODAL ═══════════════ -->
+  <div class="modal hidden" id="settings">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2>Settings</h2>
+        <div class="spacer"></div>
+        <button class="mini-btn" id="btnSetClose">✕</button>
+      </header>
+      <div class="modal-body">
+        <nav class="set-tabs" id="setTabs">
+          <button class="on" data-tab="general">General</button>
+          <button data-tab="voice">Voice</button>
+          <button data-tab="appearance">Appearance</button>
+          <button data-tab="windows">Windows</button>
+          <button data-tab="models">AI models</button>
+          <button data-tab="keys">API keys</button>
+          <button data-tab="user">User info &amp; e-mail</button>
+        </nav>
+        <div class="set-pages" id="setPages">
+
+          <section class="set-page on" data-page="general">
+            <label class="row"><span>Input mode</span>
+              <select id="s_mode"><option value="auto">Auto (classify)</option><option value="chat">Chat only</option><option value="command">Command only</option></select>
+            </label>
+            <label class="row"><span>Agent step cap <em>(0 = as many as needed, safety cap 200)</em></span>
+              <input id="s_steps" type="number" min="0" max="200">
+            </label>
+            <label class="row switch"><span>Dry run <em>(show what would happen, do nothing)</em></span>
+              <input type="checkbox" id="s_dry"><i></i>
+            </label>
+            <label class="row switch"><span>Allow destructive actions <em>(delete / pay / send)</em></span>
+              <input type="checkbox" id="s_allow_destructive"><i></i>
+            </label>
+            <label class="row switch"><span>DeepSeek cursor refinement</span>
+              <input type="checkbox" id="s_cursor_ai"><i></i>
+            </label>
+          </section>
+
+          <section class="set-page" data-page="voice">
+            <label class="row switch"><span>Voice reception <em>(always-on microphone, every phrase is processed)</em></span>
+              <input type="checkbox" id="s_autolisten"><i></i>
+            </label>
+            <label class="row"><span>Speech-to-text model <em>(AI model or local Windows recognition)</em></span>
+              <select id="s_voice_model"><option value="local:windows">Windows / local recognition</option></select>
+            </label>
+            <label class="row switch"><span>Thursday speaks <em>(replies read aloud)</em></span>
+              <input type="checkbox" id="s_tts"><i></i>
+            </label>
+            <label class="row"><span>Voice engine</span>
+              <select id="s_tts_engine"><option value="auto">Auto (API voice, Windows fallback)</option><option value="local">Windows voice only</option></select>
+            </label>
+            <label class="row"><span>Windows voice <em>(used when the engine is Local)</em></span>
+              <select id="s_tts_voice_local"><option value="">System default</option></select>
+            </label>
+            <label class="row"><span>API voice <em>(used for every line when the engine is Auto)</em></span>
+              <select id="s_tts_voice">
+                <option value="onyx">onyx</option><option value="alloy">alloy</option>
+                <option value="echo">echo</option><option value="fable">fable</option>
+                <option value="nova">nova</option><option value="shimmer">shimmer</option>
+              </select>
+            </label>
+            <label class="row switch"><span>Narrate task steps aloud</span>
+              <input type="checkbox" id="s_narrate"><i></i>
+            </label>
+            <label class="row switch"><span>Speak side-panel errors aloud</span>
+              <input type="checkbox" id="s_speak_errors"><i></i>
+            </label>
+            <div class="row"><span>Test the voice</span>
+              <button class="mini-btn" id="btnVoiceTest">▶ Speak a test line</button>
+            </div>
+          </section>
+
+          <section class="set-page" data-page="appearance">
+            <div class="settings-group">
+              <div class="settings-group-title">Quick controls</div>
+              <div class="quick-setting">
+                <span>Main stage</span>
+                <div class="seg" id="segVisual">
+                  <button data-vis="animation" class="on">◉ Thursday</button>
+                  <button data-vis="video">▭ Screen</button>
+                </div>
+              </div>
+              <div class="quick-setting">
+                <span>Theme</span>
+                <div class="themes" id="themeDots">
+                  <button data-th="arc" class="th th-arc" title="Arc Reactor"></button>
+                  <button data-th="carbon" class="th th-carbon" title="Carbon"></button>
+                  <button data-th="iron" class="th th-iron" title="Iron"></button>
+                  <button data-th="stealth" class="th th-stealth" title="Stealth"></button>
+                  <button data-th="war" class="th th-war" title="War Machine"></button>
+                  <button data-th="holo" class="th th-holo" title="Hologram"></button>
+                  <button data-th="ember" class="th th-ember" title="Ember"></button>
+                </div>
+              </div>
+              <input type="hidden" id="s_theme" value="arc">
+              <input type="hidden" id="s_hud_visual" value="animation">
+            </div>
+            <label class="row switch"><span>Robotic sounds on the loading screen</span>
+              <input type="checkbox" id="s_boot_sound"><i></i>
+            </label>
+            <label class="row switch"><span>Show the 0.6 s loading screen on launch</span>
+              <input type="checkbox" id="s_show_boot"><i></i>
+            </label>
+            <div class="settings-group settings-status">
+              <div class="settings-group-title">System status</div>
+              <div class="st-row"><span class="dot" id="dotBackend"></span><span id="stBackend">connecting…</span></div>
+              <div class="st-row"><span class="dot" id="dotNet"></span><span id="stNet">checking…</span></div>
+              <div class="st-row"><span class="dot" id="dotMic"></span><span id="stMic">mic off</span></div>
+              <div class="st-voice" id="stVoice"></div>
+              <div class="st-user" id="stUser">user</div>
+            </div>
+          </section>
+
+          <section class="set-page" data-page="windows">
+            <label class="row switch"><span>When Thursday opens, may it rearrange windows</span>
+              <input type="checkbox" id="s_windows_on_open"><i></i>
+            </label>
+            <label class="row switch"><span>Show Dynamic Island when Thursday is minimized <em>(enabled by default)</em></span>
+              <input type="checkbox" id="s_show_island_when_minimized"><i></i>
+            </label>
+            <label class="row switch"><span>Minimize Thursday while a task runs</span>
+              <input type="checkbox" id="s_minimize_on_run"><i></i>
+            </label>
+            <label class="row switch"><span>Minimize ALL apps so the agent sees a clean desktop</span>
+              <input type="checkbox" id="s_minimize_all_on_run"><i></i>
+            </label>
+            <label class="row switch"><span>Restore windows to their exact size when the task ends</span>
+              <input type="checkbox" id="s_restore_windows_after"><i></i>
+            </label>
+            <label class="row switch"><span>Bring the window the task opened back on top</span>
+              <input type="checkbox" id="s_focus_opened_window"><i></i>
+            </label>
+            <label class="row switch"><span>Pin Thursday above everything (📌)</span>
+              <input type="checkbox" id="s_always_on_top"><i></i>
+            </label>
+            <label class="row switch"><span>Index all apps &amp; files when Thursday opens</span>
+              <input type="checkbox" id="s_scan_on_start"><i></i>
+            </label>
+            <div class="row"><span>Device library</span>
+              <button class="mini-btn" id="btnRescan">↻ Rescan now</button>
+              <span class="set-note" id="scanState"></span>
+            </div>
+          </section>
+
+          <section class="set-page" data-page="models">
+            <div class="prov-strip" id="provStrip"></div>
+            <div class="local-ai-card">
+              <div class="settings-group-title">Local AI provider</div>
+              <p class="set-help">Use Ollama or LM Studio through its OpenAI-compatible API. Start the local server first, then enter its endpoint and model name.</p>
+              <label class="row"><span>Endpoint <em>Ollama: http://127.0.0.1:11434/v1<br>LM Studio: http://127.0.0.1:1234/v1</em></span>
+                <input id="s_local_base_url" placeholder="http://127.0.0.1:11434/v1">
+              </label>
+              <label class="row"><span>Local model <em>Example: llama3.1:8b or qwen2.5:7b</em></span>
+                <input id="s_local_model" placeholder="enter the model name installed locally">
+              </label>
+              <label class="row"><span>API key <em>Usually local (Ollama ignores this)</em></span>
+                <input id="s_local_api_key" type="password" placeholder="local">
+              </label>
+            </div>
+            <label class="row"><span>Chat model <em>(conversation — Groq recommended)</em></span>
+              <select id="s_model_chat"></select>
+            </label>
+            <label class="row"><span>Agent model <em>(desktop clicking &amp; vision)</em></span>
+              <select id="s_model_agent"></select>
+            </label>
+            <label class="row"><span>Cursor model <em>(aim refinement — DeepSeek)</em></span>
+              <select id="s_model_cursor"></select>
+            </label>
+          </section>
+
+          <section class="set-page" data-page="keys">
+            <p class="set-help">Keys live in <code>.env</code> next to the program; anything pasted here is
+              stored in <code>settings.json</code> too. Groq runs chat + intent — when it and the internet
+              are present it is used for the one routing task; otherwise it is done locally.</p>
+            <label class="row"><span>Provider</span>
+              <select id="k_provider">
+                <option value="groq">Groq (GROQ_API_KEY)</option>
+                <option value="openai">OpenAI (OPENAI_API_KEY)</option>
+                <option value="gemini">Gemini (GEMINI_API_KEY)</option>
+                <option value="deepseek">DeepSeek (DEEPSEEK_API_KEY)</option>
+                <option value="grok">xAI Grok (XAI_API_KEY)</option>
+              </select>
+            </label>
+            <label class="row"><span>API key</span>
+              <input id="k_key" type="password" placeholder="paste the key…">
+            </label>
+            <div class="row"><span></span>
+              <button class="mini-btn strong" id="btnKeySave">Save key</button>
+              <button class="mini-btn" id="btnKeyClear">Clear key</button>
+            </div>
+            <div class="prov-strip" id="provStrip2"></div>
+          </section>
+
+          <section class="set-page" data-page="user">
+            <p class="set-help">Thursday asks for your gmail the first time it sends an e-mail. Outgoing
+              mail is carried by your <b>Formspree</b> form — paste its code below (you create the form at
+              formspree.io, the code looks like <code>abcdwxyz</code>).</p>
+            <label class="row"><span>Your name <em>(greeting: “Welcome back, …”)</em></span>
+              <input id="u_name" placeholder="leave empty → just “Welcome back.”">
+            </label>
+            <label class="row"><span>Your gmail</span>
+              <input id="u_email" type="email" placeholder="you@gmail.com">
+            </label>
+            <label class="row"><span>Your phone number <em>(optional)</em></span>
+              <input id="u_phone" placeholder="+1 555 …">
+            </label>
+            <label class="row"><span>Formspree form code</span>
+              <input id="u_formspree" placeholder="e.g. xqkrgabc">
+            </label>
+            <div class="row"><span>E-mail status</span><span class="set-note" id="emailState"></span></div>
+          </section>
+
+        </div>
+      </div>
+      <footer class="modal-foot">
+        <span class="set-path" id="setPath" title="Memory location of settings.json"></span>
+        <div class="spacer"></div>
+        <button class="mini-btn strong" id="btnSetSave">Save settings</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- ═══════════════ FIRST-TIME E-MAIL SETUP MODAL ═══════════════ -->
+  <div class="modal hidden" id="emailModal">
+    <div class="modal-card small">
+      <header class="modal-head"><h2>E-mail setup</h2><div class="spacer"></div>
+        <button class="mini-btn" id="btnEmailClose">✕</button></header>
+      <div class="modal-body">
+        <p class="set-help">So Thursday can send e-mail for you, give it your gmail once. Delivery is
+          handled by your Formspree form — paste its code (from formspree.io) below. Everything is stored
+          in <code>settings.json</code>.</p>
+        <label class="row"><span>Your gmail</span><input id="e_email" type="email" placeholder="you@gmail.com"></label>
+        <label class="row"><span>Your name</span><input id="e_name" placeholder="optional"></label>
+        <label class="row"><span>Formspree form code</span><input id="e_formspree" placeholder="e.g. xqkrgabc"></label>
+      </div>
+      <footer class="modal-foot"><div class="spacer"></div>
+        <button class="mini-btn strong" id="btnEmailSave">Save &amp; close</button></footer>
+    </div>
+  </div>
+
+</div>
+
+<div id="toasts"></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script src="Thursday.js"></script>
+</body>
+</html>
