@@ -190,9 +190,10 @@
             <label class="row switch"><span>Voice reception <em>(always-on microphone, every phrase is processed)</em></span>
               <input type="checkbox" id="s_autolisten"><i></i>
             </label>
-            <label class="row"><span>Speech-to-text model <em>(AI model or local Windows recognition)</em></span>
+            <label class="row"><span>Speech-to-text model <em>(DeepSeek recommended; Groq is fastest; OpenAI is high accuracy)</em></span>
               <select id="s_voice_model"><option value="local:windows">Windows / local recognition</option></select>
             </label>
+            <p class="set-help">Hosted choices appear when their API key is configured. DeepSeek ASR is recommended for accuracy; Groq Whisper is usually fastest.</p>
             <label class="row switch"><span>Thursday speaks <em>(replies read aloud)</em></span>
               <input type="checkbox" id="s_tts"><i></i>
             </label>
@@ -277,7 +278,7 @@
             <label class="row switch"><span>Restore windows to their exact size when the task ends</span>
               <input type="checkbox" id="s_restore_windows_after"><i></i>
             </label>
-            <label class="row switch"><span>Bring the window the task opened back on top</span>
+            <label class="row switch"><span>Let the AI choose the final window to show on top <em>(disable to leave Thursday on top)</em></span>
               <input type="checkbox" id="s_focus_opened_window"><i></i>
             </label>
             <label class="row switch"><span>Pin Thursday above everything (📌)</span>

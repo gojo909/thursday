@@ -58,10 +58,10 @@ def _beep_seq(notes):
             time.sleep(ms / 1000)
 
 def chime(name):
-    notes = CHIMES.get(name)
-    if not notes:
-        return
-    threading.Thread(target=lambda: _safe(_beep_seq, notes), daemon=True).start()
+    # Chimes are intentionally disabled.  In always-on mode the listener
+    # opens capture windows repeatedly, and system beeps are distracting and
+    # can sound like an accidental click.  The HUD already shows every state.
+    return
 
 def _safe(fn, *a):
     try:
@@ -157,6 +157,13 @@ def set_transcriber(fn):
 
 def set_stt_model(model):
     _TRANSCRIBER["model"] = str(model or "local:windows")
+
+def stt_model():
+    return _TRANSCRIBER["model"]
+
+def last_stt_error():
+    """Return the last capture/transcription error, if any."""
+    return str(_L.get("stt_error") or "")
 
 def interrupt_listening():
     """Request an active recorder to stop without waiting for its transcript."""
@@ -329,7 +336,7 @@ def announce(chime_name, text):
 
 # ================================================================ STT
 _L = {"mode": None, "stop": False, "done": False,
-      "text": "", "err": None, "frames": []}
+      "text": "", "err": None, "stt_error": "", "frames": []}
 
 def is_listening():
     return _L["mode"] is not None
@@ -397,15 +404,41 @@ def _start_recorder():
     threading.Thread(target=run, daemon=True).start()
 
 def _transcribe_frames(frames) -> str:
+    _L["stt_error"] = ""
     if not frames:
         return ""
     np = _try_import("numpy")
     if np is None:
         print("[stt] numpy missing — run: pip install numpy")
         return ""
-    pcm = np.concatenate(frames, axis=0)
+    pcm = np.concatenate(frames, axis=0).reshape(-1)
     if len(pcm) / 16000 < 0.4:
         return ""
+
+    # Do not send silence or low-level room noise to a recognizer. Hosted and
+    # offline STT engines often hallucinate short phrases such as "thank you"
+    # when given an empty multi-second recording.
+    values = pcm.astype(np.float32)
+    rms = float(np.sqrt(np.mean(values * values))) if len(values) else 0.0
+    p95 = float(np.percentile(np.abs(values), 95)) if len(values) else 0.0
+    if rms < 120.0 and p95 < 350.0:
+        print("[stt] ignored quiet microphone window")
+        return ""
+
+    # Reject isolated clicks/pops as well as steady background noise. Speech
+    # normally occupies several 20 ms frames; a single transient does not.
+    frame_len = 320  # 20 ms at 16 kHz
+    frame_count = len(values) // frame_len
+    if frame_count:
+        trimmed = values[:frame_count * frame_len].reshape(frame_count, frame_len)
+        frame_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+        noise_floor = float(np.percentile(frame_rms, 20))
+        active_threshold = max(180.0, noise_floor * 2.5)
+        active = int(np.count_nonzero(frame_rms > active_threshold))
+        if active < max(3, int(frame_count * 0.01)):
+            print("[stt] ignored non-speech microphone window")
+            return ""
+
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
@@ -413,15 +446,22 @@ def _transcribe_frames(frames) -> str:
     wav_bytes = buf.getvalue()
     transcriber = _TRANSCRIBER["fn"]
     model = _TRANSCRIBER["model"]
-    if transcriber and model.startswith("groq:"):
+    if model.startswith(("groq:", "openai:", "deepseek:")):
+        # Never fall back to a second recognizer after hosted-STT failure:
+        # that fallback is a common source of confident silence hallucinations.
+        if not transcriber:
+            _L["stt_error"] = "Selected hosted speech provider is not configured"
+            print("[stt] hosted transcription is not configured")
+            return ""
         try:
-            text = transcriber(wav_bytes, model).strip()
-            if text:
-                return text
+            return (transcriber(wav_bytes, model) or "").strip()
         except Exception as e:
+            _L["stt_error"] = str(e)
             print(f"[stt] AI transcription failed: {e}")
+            return ""
     sr = _try_import("speech_recognition")
     if sr is None:
+        _L["stt_error"] = "SpeechRecognition is not installed"
         print("[stt] SpeechRecognition missing — run: pip install SpeechRecognition")
         return ""
     try:
@@ -442,6 +482,7 @@ def _transcribe_frames(frames) -> str:
         except Exception:
             pass
     except Exception as e:
+        _L["stt_error"] = f"local speech recognition failed: {e}"
         print(f"[stt] {e}")
     return ""
 
@@ -450,13 +491,16 @@ def start_listening():
     """Begin capturing speech. Returns (ok: bool, reason: str)."""
     if _L["mode"]:
         return False, "already listening"
-    chime("listen")
+    # Always-on listening opens a short capture window repeatedly.  A chime
+    # here becomes an intrusive beep every few seconds, so microphone state
+    # is communicated by the HUD instead of playing a system sound.
 
     # backend 1: WinRT (only exists on Py <= 3.12 with winsdk installed)
     # AI transcription needs the raw PCM frames collected by sounddevice.
     # WinRT returns its own Windows transcript, so bypass it when an AI STT
     # model is selected.
-    if IS_WIN and _winsdk_ok() and not _TRANSCRIBER["model"].startswith("groq:"):
+    hosted = _TRANSCRIBER["model"].startswith(("groq:", "openai:", "deepseek:"))
+    if IS_WIN and _winsdk_ok() and not hosted:
         try:
             _start_winsdk()
             if not _L["err"]:
@@ -471,6 +515,7 @@ def start_listening():
         return False, ("no speech backend — run:  "
                        "pip install sounddevice SpeechRecognition")
     if (not _TRANSCRIBER["model"].startswith("groq:")
+            and not _TRANSCRIBER["model"].startswith(("openai:", "deepseek:"))
             and _try_import("speech_recognition") is None):
         return False, ("transcriber missing — run:  "
                        "pip install SpeechRecognition")
@@ -481,6 +526,7 @@ def start_listening():
         time.sleep(0.05)
     if _L["err"]:
         reason = str(_L["err"])
+        _L["stt_error"] = f"microphone could not start: {reason}"
         _L.update({"mode": None, "err": None})
         return False, f"microphone could not start: {reason}"
     _L["mode"] = "sd"
@@ -507,14 +553,15 @@ def stop_listening() -> str:
                 break
             time.sleep(0.1)
         if _L["err"]:
+            _L["stt_error"] = f"microphone recorder error: {_L['err']}"
             print("[stt] recorder error:", _L["err"])
         else:
             time.sleep(0.05)                # grab the tail of the audio promptly
             text = _transcribe_frames(_L.get("frames", []))
     _L.update({"mode": None, "stop": False, "done": False,
                "text": "", "frames": [], "err": None})
-    if text:
-        chime("heard")
+    # Do not beep when speech is recognized either; this is especially noisy
+    # with the always-on listener and can be mistaken for a new input prompt.
     return text
 
 # quick self-test:  python voice.py

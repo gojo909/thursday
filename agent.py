@@ -53,6 +53,8 @@ OPENAI_ROOT = {"grok":     "https://api.x.ai/v1/chat/completions",
                "groq":     "https://api.groq.com/openai/v1/chat/completions"}
 LOCAL_ROOT = "http://127.0.0.1:11434/v1/chat/completions"
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
+DEEPSEEK_STT_URL = "https://api.deepseek.com/v1/tools/asr"
 
 # ---------------------------------------------------------------- providers
 PROVIDERS = {
@@ -73,6 +75,10 @@ GROQ_MODELS      = ["llama-3.3-70b-versatile",
                     "openai/gpt-oss-120b",
                     "openai/gpt-oss-20b"]
 GROQ_STT_MODELS  = ["whisper-large-v3", "whisper-large-v3-turbo"]   # speech-to-text only, not chat
+# Keep GPT-4o transcription models out of the voice selector.  The generic
+# OpenAI transcription model remains available for users who want OpenAI STT.
+OPENAI_STT_MODELS = ["gpt-transcribe"]
+DEEPSEEK_STT_MODELS = ["deepseek-asr"]
 DEEPSEEK_MODELS  = ["deepseek-chat", "deepseek-reasoner"]
 GROK_MODELS      = ["grok-4", "grok-3", "grok-2-vision-1212"]
 
@@ -699,20 +705,57 @@ def chat(provider: str, model: str, key: str, system: str, text: str) -> str:
         raise RuntimeError(f"API {r.status_code}: {r.text[:300]}")
     return r.json()["choices"][0]["message"]["content"]
 
-# ---------------------------------------------------------------- speech-to-text (Groq Whisper)
-def transcribe_groq(audio_path: str, model: str = "whisper-large-v3-turbo") -> str:
-    """Transcribe an audio file with Groq Whisper (100 MB file limit)."""
-    if "groq" not in KEYS:
-        raise RuntimeError("groq not configured")
-    with open(audio_path, "rb") as f:
-        r = requests.post(GROQ_STT_URL,
-                          headers={"Authorization": f"Bearer {KEYS['groq']}"},
-                          data={"model": model},
-                          files={"file": (os.path.basename(audio_path), f)},
-                          timeout=120)
+# ---------------------------------------------------------------- speech-to-text
+def _stt_api_error(provider, response):
+    """Turn a hosted STT response into a useful task-panel error."""
+    detail = response.text[:300].replace("\n", " ").strip()
+    if response.status_code in (401, 403):
+        return f"{provider.title()} speech API key rejected (HTTP {response.status_code}). Check the {provider.upper()} key."
+    if response.status_code == 429:
+        return f"{provider.title()} speech API rate limit reached (HTTP 429). Try again shortly."
+    if response.status_code >= 500:
+        return f"{provider.title()} speech API unavailable (HTTP {response.status_code}). Try again shortly."
+    return f"{provider.title()} speech API failed (HTTP {response.status_code}): {detail or 'no details'}"
+
+def transcribe_audio(audio_path: str, model_id: str) -> str:
+    """Transcribe WAV audio through the selected hosted STT provider."""
+    provider, _, model = str(model_id or "").partition(":")
+    provider = provider.lower().strip()
+    model = model.strip()
+    if provider not in ("groq", "openai", "deepseek"):
+        raise RuntimeError(f"No hosted speech-to-text adapter for '{model_id}'. Choose Local, Groq, OpenAI, or DeepSeek.")
+    if provider not in KEYS:
+        raise RuntimeError(f"No {provider.title()} API key configured. Add it in Settings → API keys.")
+
+    if provider == "groq":
+        url, data = GROQ_STT_URL, {"model": model or "whisper-large-v3-turbo"}
+    elif provider == "openai":
+        url, data = OPENAI_STT_URL, {"model": model or "gpt-transcribe"}
+    else:
+        # DeepSeek ASR detects the language and does not take a model field.
+        url, data = DEEPSEEK_STT_URL, {}
+    try:
+        with open(audio_path, "rb") as f:
+            r = requests.post(url,
+                              headers={"Authorization": f"Bearer {KEYS[provider]}"},
+                              data=data,
+                              files={"file": (os.path.basename(audio_path), f, "audio/wav")},
+                              timeout=120)
+    except requests.RequestException as e:
+        raise RuntimeError(f"{provider.title()} speech API connection failed: {e}") from e
     if r.status_code != 200:
-        raise RuntimeError(f"API {r.status_code}: {r.text[:300]}")
-    return r.json().get("text", "")
+        raise RuntimeError(_stt_api_error(provider, r))
+    try:
+        text = r.json().get("text", "")
+    except ValueError as e:
+        raise RuntimeError(f"{provider.title()} speech API returned invalid JSON") from e
+    if not isinstance(text, str):
+        raise RuntimeError(f"{provider.title()} speech API returned no transcript")
+    return text.strip()
+
+def transcribe_groq(audio_path: str, model: str = "whisper-large-v3-turbo") -> str:
+    """Backward-compatible Groq Whisper wrapper."""
+    return transcribe_audio(audio_path, f"groq:{model}")
 
 # ---------------------------------------------------------------- models list
 def list_models(key: str):

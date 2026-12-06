@@ -286,37 +286,21 @@ function sayFallback(text) {
   } catch (e) { /* silent */ }
 }
 
-/* ─────────────────────── robotic sounds (WebAudio) ─────────────────────── */
-let _ac = null;
-function beep(f, t, dur, type, vol) {
-  try {
-    _ac = _ac || new (window.AudioContext || window.webkitAudioContext)();
-    if (_ac.state === "suspended") { _ac.resume(); }
-    const o = _ac.createOscillator(), g = _ac.createGain();
-    o.type = type || "square"; o.frequency.value = f;
-    const t0 = _ac.currentTime + t;
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.exponentialRampToValueAtTime(vol || 0.10, t0 + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    o.connect(g); g.connect(_ac.destination);
-    o.start(t0); o.stop(t0 + dur + 0.05);
-  } catch (e) { /* audio unavailable — stay silent */ }
-}
-function bootSfx() {
-  beep(170, 0.00, 0.10);
-  beep(240, 0.13, 0.09);
-  beep(330, 0.25, 0.09);
-  beep(520, 0.38, 0.16, "sawtooth", 0.06);   // rising "systems online"
-}
-function chimeOk()  { beep(660, 0, .07, "square", .05); beep(880, .09, .09, "square", .05); }
-function chimeErr() { beep(300, 0, .12, "square", .07); beep(220, .14, .14, "square", .07); }
+/* ─────────────────────────────── sound ────────────────────────────────────
+   The HUD is intentionally silent.  The old WebAudio beeps were easy to
+   mistake for a mouse click, especially while the always-on listener polled.
+   Voice replies remain controlled by the Voice setting/backend. */
+function chimeOk()  {}
+function chimeErr() {}
 
 /* ─────────────────────────── boot screen (0.6 s) ─────────────────────────── */
+let _bootStarted = false;
 function boot() {
+  if (_bootStarted) return;
+  _bootStarted = true;
   const b = $("boot");
   if (S.settings.show_boot === false) { b.classList.add("gone"); return; }
   const subs = ["calibrating voice systems…", "linking local brain…"];
-  bootSfx();
   let i = 0;
   const swap = setInterval(() => { $("bootSub").textContent = subs[i++ % subs.length]; }, 220);
   setTimeout(() => {
@@ -1067,8 +1051,10 @@ window.addEventListener("load", () => {
   greetByClock();
   bind();
   initParticleOrbs();
-  boot();
-  ping();
+  // Wait briefly for the first ping so the saved boot_sound setting is known.
+  // The fallback keeps the HUD responsive if the backend is slow or offline.
+  const bootFallback = setTimeout(boot, 900);
+  ping().then(() => { clearTimeout(bootFallback); boot(); });
   setInterval(ping, 4000);
   poll();
   setInterval(poll, 800);

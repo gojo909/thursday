@@ -11,8 +11,8 @@ MIC:    ALWAYS-ON by default — every recognized phrase is routed through chat/
 WINDOW: task sequence — 1) snapshot the desktop, 2) minimise the HUD and EVERY open app,
         3) wait until the desktop is truly clear, 4) ONLY THEN start vision/planning.
         When the task ends (any outcome) every window is restored to its EXACT original
-        size/position, the HUD comes back, and the window the task opened most recently
-        is brought to the foreground on top of everything.
+        size/position, then the task model chooses which visible window should finish
+        in the foreground. If that is not the HUD, the HUD stays minimised.
         The HUD is NOT always-on-top by default — the 📌 PIN button (or settings) pins it,
         so you can move freely between the Thursday window and your other windows.
 STEPS:  settings "steps" caps the agent loop. 0 = as many steps as needed (safety cap 200).
@@ -68,7 +68,13 @@ import voice, local_brain, intent
 from agent import (execute, screenshot_b64, flagged, ask_model, chat,
                    load_keys, KEYS, PROVIDERS, ALL_MODELS, LAST_RAW,
                    aim, pick_default_model, configure_local, W, H,
-                   transcribe_groq, GROQ_STT_MODELS)
+                   transcribe_audio, GROQ_STT_MODELS, OPENAI_STT_MODELS,
+                   DEEPSEEK_STT_MODELS)
+
+SUPPORTED_STT_MODELS = {"local:windows"}
+SUPPORTED_STT_MODELS.update(f"groq:{m}" for m in GROQ_STT_MODELS)
+SUPPORTED_STT_MODELS.update(f"deepseek:{m}" for m in DEEPSEEK_STT_MODELS)
+SUPPORTED_STT_MODELS.update(f"openai:{m}" for m in OPENAI_STT_MODELS)
 
 USER = os.environ.get("USERNAME", "sir")
 SETTINGS_PATH = os.path.join(HERE, "settings.json")
@@ -82,7 +88,7 @@ DEFAULT_SETTINGS = {
     "steps": 7,                           # agent step cap; 0 = as many as needed (safety cap 200)
     "dry": False, "allow_destructive": False, "tts": True,
     "autolisten": True,
-    "voice_model": "local:windows",        # local Windows STT or groq:<whisper model>
+    "voice_model": "local:windows",        # local Windows or supported hosted STT model
     "show_island_when_minimized": True,     # Dynamic Island follows a minimized HUD by default
     "cursor_ai": False,                   # DeepSeek only sees a text description, so it can hurt aim; opt in
     "mode": "auto",                       # auto | chat | command   (the UI selector)
@@ -93,7 +99,7 @@ DEFAULT_SETTINGS = {
     "minimize_all_on_run": True,          # minimise EVERY open app so the agent sees a clean desktop
     "restore_windows_after": True,        # bring the apps back (exact original size) when the task ends
     "always_on_top": False,               # ── NEW ── pin the HUD above everything (📌 PIN button toggles)
-    "focus_opened_window": True,          # ── NEW ── after a task, the app the task opened returns on top
+    "focus_opened_window": True,          # use the task model to choose the final foreground window
     "theme": "arc",
     # ── NEW ── user profile: greeting + outgoing e-mail use these (Settings › User info)
     "user_name": "",                      # "Welcome back, {user}" — empty says just "Welcome back."
@@ -105,7 +111,7 @@ DEFAULT_SETTINGS = {
     "local_api_key": "local",             # usually ignored by local servers
     # ── NEW ── stage / appearance
     "hud_visual": "animation",            # animation = glowing Thursday core | video = live screen feed
-    "boot_sound": True,                   # robotic sounds on the loading screen
+    "boot_sound": False,                  # keep startup silent by default
     "show_boot": True,                    # 0.6 s loading screen on launch
     # ── NEW ── speech detail
     "tts_voice_local": "",                # Windows SAPI voice used by the local engine (Settings › Voice)
@@ -123,7 +129,8 @@ def load_settings():
     s = dict(DEFAULT_SETTINGS)
     try:
         if os.path.exists(SETTINGS_PATH):
-            s.update(json.load(open(SETTINGS_PATH)))
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                s.update(json.load(f))
     except Exception: pass
     changed = False
     if s.get("theme") not in THEMES:
@@ -137,14 +144,25 @@ def load_settings():
             print(f"[settings] {k}={s.get(k)!r} is no longer available — using {DEFAULT_SETTINGS[k]!r}")
             s[k] = DEFAULT_SETTINGS[k]
             changed = True
+    if s.get("voice_model") not in SUPPORTED_STT_MODELS:
+        print(f"[settings] voice_model={s.get('voice_model')!r} is no longer supported — using local Windows recognition")
+        s["voice_model"] = DEFAULT_SETTINGS["voice_model"]
+        changed = True
     if changed:
-        try: json.dump(s, open(SETTINGS_PATH, "w"), indent=2)
+        try:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(s, f, indent=2, ensure_ascii=False)
         except Exception: pass
     return s
 
 def save_settings(s):
-    try: json.dump(s, open(SETTINGS_PATH, "w"), indent=2)
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        return True
     except Exception as e: print("[settings]", e)
+    return False
 
 SETTINGS = load_settings()
 configure_local(SETTINGS.get("local_base_url"), SETTINGS.get("local_model"),
@@ -378,9 +396,8 @@ if IS_WIN:
             _u32.keybd_event(0x12, 0, 2, 0)          # ALT up
         except Exception: pass
 
-    def window_stage_end():
-        """Restore everything: pre-existing windows to their EXACT original size/position,
-        the HUD back, and — last of all — the window the task opened most recently on top.
+    def window_stage_end(model_id="", goal="", summary=""):
+        """Restore apps, ask the model for the final foreground window, then finish the HUD.
         Called from run_agent's finally: runs on done, STOP, errors, cap and crashes."""
         WM["tracking"] = False
         saved, WM["saved"] = WM["saved"], []
@@ -398,20 +415,37 @@ if IS_WIN:
             if done:
                 emit("log", msg=f"[window] restored {done} app window(s) to their original size",
                      cls="l-sys")
-        window_restore()
-        # the window the task was ordered to open goes back on top of everything
-        if SETTINGS.get("focus_opened_window", True) and WM["new"]:
-            target = WM["new"][-1]                   # most recently opened
-            if _u32.IsWindow(target):
-                _force_foreground(target)
-                emit("log", msg="[window] brought the window the task opened back on top", cls="l-sys")
+        candidates = _final_window_candidates()
+        if not SETTINGS.get("focus_opened_window", True):
+            target, reason = 0, "AI final-window choice disabled in Settings"
+        else:
+            target, reason = _ai_choose_final_window(model_id, goal, summary, candidates)
+            if target is None:
+                target = _heuristic_final_window(candidates, goal)
+                reason = f"fallback: {reason}"
+        target_row = next((c for c in candidates if int(c["hwnd"]) == int(target)), None)
+        target_title = target_row["title"] if target_row else "THURSDAY (HUD)"
+        emit("log", msg=f"[window] final foreground choice: {target_title} ({reason})", cls="l-sys")
+        if target and _u32.IsWindow(target):
+            # The chosen work window remains visible and above every other app.
+            window_minimize()                 # keep the HUD from covering the result
+            _force_foreground(target)
+            if SETTINGS.get("show_island_when_minimized", True):
+                island_show()
+            else:
+                island_hide()
+        else:
+            # THURSDAY is the selected final window: restore it and keep the
+            # Dynamic Island hidden because it is no longer needed.
+            window_restore()
+            island_hide()
         WM["new"] = []; WM["pre"] = set()
 else:
     def apply_on_top(flag=None): pass
     def window_stage_start():  pass
     def wait_desktop_clear(timeout=3.0): time.sleep(0.6)
     def window_track_new():    pass
-    def window_stage_end():    window_restore()
+    def window_stage_end(*_args): window_restore()
 
 def island_show():
     if not SETTINGS.get("show_island_when_minimized", True):
@@ -442,7 +476,7 @@ def window_state_loop():
             ISLAND_STATE["last_minimized"] = minimized
             if minimized and SETTINGS.get("show_island_when_minimized", True):
                 island_show()
-            elif not minimized and not BUSY["flag"]:
+            elif (not minimized or not SETTINGS.get("show_island_when_minimized", True)) and not BUSY["flag"]:
                 island_hide()
         except Exception:
             pass
@@ -513,15 +547,12 @@ voice.set_api_tts(api_tts)
 
 def transcribe_voice_audio(wav_bytes, model_id):
     """Send captured WAV audio to the selected AI STT provider."""
-    if not str(model_id).startswith("groq:") or "groq" not in KEYS:
-        return ""
-    model = str(model_id).split(":", 1)[1]
     fd, path = tempfile.mkstemp(prefix="thursday_stt_", suffix=".wav")
     os.close(fd)
     try:
         with open(path, "wb") as f:
             f.write(wav_bytes)
-        return transcribe_groq(path, model=model)
+        return transcribe_audio(path, model_id)
     finally:
         try: os.remove(path)
         except OSError: pass
@@ -538,8 +569,21 @@ def voice_model_choices():
     choices = [{"id": "local:windows", "label": "Windows / local recognition"}]
     if "groq" in KEYS:
         choices.extend({"id": f"groq:{model}",
-                        "label": f"Groq / {model} (AI speech-to-text)"}
+                        "label": f"Groq / {model} (fast Whisper STT)"}
                        for model in GROQ_STT_MODELS)
+    if "deepseek" in KEYS:
+        choices.extend({"id": f"deepseek:{model}",
+                        "label": f"DeepSeek / {model} (recommended accuracy)"}
+                       for model in DEEPSEEK_STT_MODELS)
+    if "openai" in KEYS:
+        choices.extend({"id": f"openai:{model}",
+                        "label": f"OpenAI / {model} (high accuracy)"}
+                       for model in OPENAI_STT_MODELS)
+    # Keep a valid saved selection visible even if its key is temporarily
+    # missing. This prevents the UI from silently changing it to local STT.
+    saved = SETTINGS.get("voice_model")
+    if saved in SUPPORTED_STT_MODELS and saved not in {c["id"] for c in choices}:
+        choices.append({"id": saved, "label": f"{saved} (saved; add provider key to use)"})
     return choices
 
 # ---------------------------------------------------------------- conversation memory
@@ -555,6 +599,73 @@ def history_prompt():
 
 def shot():
     with _SHOT_LOCK: return screenshot_b64()
+
+def _final_window_candidates():
+    """Return every visible app the final selector is allowed to foreground."""
+    if not IS_WIN:
+        return [{"hwnd": 0, "title": "THURSDAY (HUD)"}]
+    rows = [{"hwnd": 0, "title": "THURSDAY (HUD)"}]
+    seen = {0}
+    for hwnd, title in _enum_app_windows(include_iconic=False):
+        if hwnd not in seen:
+            rows.append({"hwnd": int(hwnd), "title": title})
+            seen.add(hwnd)
+    return rows
+
+def _heuristic_final_window(candidates, goal=""):
+    """Safe fallback when the final selector cannot reach the API."""
+    by_id = {int(c["hwnd"]): c for c in candidates}
+    # Prefer a window actually discovered during this task.
+    for hwnd in reversed(WM.get("new", [])):
+        if int(hwnd) in by_id:
+            return int(hwnd)
+    # If the goal names an app, match its restored title even when it was
+    # already open before the task and therefore was not in WM['new'].
+    words = re.findall(r"[a-z0-9]{3,}", str(goal).lower())
+    for c in candidates:
+        title = c["title"].lower()
+        if c["hwnd"] and any(w in title for w in words):
+            return int(c["hwnd"])
+    return 0
+
+def _ai_choose_final_window(model_id, goal, summary, candidates):
+    """Ask the task model which restored window must finish in the foreground."""
+    if not model_id or not candidates:
+        return None, "no model or candidates"
+    provider, _, model = model_id.partition(":")
+    if provider not in KEYS:
+        return None, f"{provider} key unavailable"
+    choices = "\n".join(f"{c['hwnd']}: {c['title']}" for c in candidates)
+    prompt = (
+        "You are making the final foreground-window decision for a completed Windows desktop task.\n"
+        f"User goal: {goal}\n"
+        f"Agent completion summary: {summary or '(task ended without a completion summary)'}\n"
+        "Restored visible window candidates (id: title):\n" + choices + "\n\n"
+        "Choose exactly one candidate. Choose the app that the task used, edited, or opened. "
+        "If the user said to open an app and write/create something, that app must finish on top "
+        "(for example, open Notepad and write an essay => the Notepad window). "
+        "Choose THURSDAY only when no task app should remain visible or the user explicitly asked "
+        "to return to THURSDAY. Never choose a task indicator or an unrelated window.\n"
+        "Return ONLY JSON in this form: {\"window_id\": 123, \"reason\": \"short reason\"}."
+    )
+    try:
+        raw = chat(provider, model, KEYS[provider],
+                   "Select the final foreground window. Follow the requested JSON format exactly.",
+                   prompt)
+        blob = re.search(r"\{.*?\}", raw or "", re.S)
+        data = json.loads(blob.group(0)) if blob else {}
+        selected = int(data.get("window_id")) if data.get("window_id") is not None else None
+        valid = {int(c["hwnd"]) for c in candidates}
+        if selected in valid:
+            return selected, str(data.get("reason") or "model selection")
+        # A tolerant title fallback helps with models that answer in prose.
+        lower = (raw or "").lower()
+        for c in candidates:
+            if c["title"].lower() in lower:
+                return int(c["hwnd"]), "model named the matching window"
+        return None, "model returned an invalid window id"
+    except Exception as e:
+        return None, f"final selector failed: {str(e)[:160]}"
 
 def _mask_hud_from_shot(raw):
     """Fallback redaction for captures taken while the HUD is still visible."""
@@ -699,6 +810,27 @@ def greet_once():
 # ---------------------------------------------------------------- microphone
 MIC  = {"mode": None}          # None | 'auto' (always-on) | 'manual' (REC button)
 AUTO = {"abort": False}
+_VOICE_ERROR = {"text": "", "at": 0.0}
+
+def _voice_provider_ready():
+    """Check hosted STT before opening the microphone."""
+    model_id = voice.stt_model()
+    provider = str(model_id).split(":", 1)[0].lower()
+    if provider in ("groq", "deepseek", "openai") and provider not in KEYS:
+        return False, (f"No {provider.title()} API key configured for speech-to-text. "
+                       "Add it in Settings → API keys, then select the STT model again.")
+    return True, ""
+
+def _voice_task_error(message):
+    """Put actionable voice failures in the task panel without spam."""
+    message = str(message or "Voice input failed").strip()
+    now = time.time()
+    if message == _VOICE_ERROR["text"] and now - _VOICE_ERROR["at"] < 8:
+        return
+    _VOICE_ERROR.update(text=message, at=now)
+    emit("log", msg=f"[voice] {message}", cls="l-err")
+    emit("alert", level="err", text=message)
+    emit("ui", action="panel", state="open")
 
 def mic_start():
     voice.stop_speaking()                        # barge-in: stop talking when you reach for the mic
@@ -709,10 +841,14 @@ def mic_start():
             time.sleep(0.1)
     if MIC["mode"]:
         return "mic busy"
+    ready, why = _voice_provider_ready()
+    if not ready:
+        _voice_task_error(why)
+        emit("status", text="VOICE ERROR", color="#e06c75")
+        return why
     ok, why = voice.start_listening()
     if not ok:
-        emit("sfx", name="alert")
-        emit("alert", level="err", text=why)
+        _voice_task_error(why)
         say("I could not start the microphone, sir.")
         return why
     MIC["mode"] = "manual"
@@ -733,17 +869,28 @@ def mic_stop():
 
 def _mic_deliver():
     emit("status", text="TRANSCRIBING", color="#e5c07b")
-    _deliver_voice_text(voice.stop_listening())
+    text = voice.stop_listening()
+    _deliver_voice_text(text, voice.last_stt_error())
 
-def _deliver_voice_text(text):
+def _deliver_voice_text(text, stt_error=""):
+    if stt_error:
+        _voice_task_error(stt_error)
+        emit("status", text="VOICE ERROR", color="#e06c75")
+        return
     if not text:
         emit("alert", level="warn", text="Could not hear you — speak closer to the mic")
+        emit("status", text="READY", color="#2ed573"); return
+    if not _voice_text_is_meaningful(text):
+        emit("log", msg=f'[mic] ignored filler/noise: "{text[:100]}"', cls="l-sys")
         emit("status", text="READY", color="#2ed573"); return
     emit("log", msg=f'[mic] heard: "{text}"', cls="l-ok")
     process_input(text, source="voice")
 
 # ---------------------------------------------------------------- ALWAYS-ON mic
 def handle_voice_command(text):
+    if not _voice_text_is_meaningful(text):
+        emit("log", msg=f'[mic] ignored filler/noise: "{text[:100]}"', cls="l-sys")
+        emit("status", text="READY", color="#2ed573"); return
     emit("log", msg=f'[mic] heard: "{text}"', cls="l-ok")
     process_input(text, source="voice")           # every phrase is classified as chat or command
 
@@ -756,9 +903,14 @@ def autolisten_loop():
                 time.sleep(0.3); continue
             if (not SETTINGS.get("autolisten", True)) or MIC["mode"] or BUSY["flag"]:
                 time.sleep(0.25); continue
+            ready, why = _voice_provider_ready()
+            if not ready:
+                _voice_task_error(why)
+                time.sleep(2); continue
             t0 = time.time()
             ok, why = voice.start_listening()
             if not ok:
+                _voice_task_error(why)
                 time.sleep(1); continue
             MIC["mode"] = "auto"
             emit("rec", on=True, auto=True)
@@ -769,6 +921,10 @@ def autolisten_loop():
                 time.sleep(0.25); waited += 0.25
             aborted = AUTO["abort"]; AUTO["abort"] = False
             text = voice.stop_listening()
+            stt_error = voice.last_stt_error()
+            if stt_error:
+                _voice_task_error(stt_error)
+                text = ""
             if text and voice.spoke_since(t0):           # window overlapped with our own voice
                 emit("log", msg=f'[mic] ignored (overlapped my own voice): "{text}"', cls="l-sys")
                 text = ""
@@ -811,6 +967,7 @@ def agent_line(text):
 
 def run_agent(goal):
     model = pick_model("model_agent", "agent")
+    final_summary = ""
     dry   = bool(SETTINGS.get("dry", False))
     allow = bool(SETTINGS.get("allow_destructive", False))
     # steps: fixed cap, or 0 = "as many steps as the task needs"
@@ -900,6 +1057,7 @@ def run_agent(goal):
 
             if name == "done":
                 summary = fargs.get("summary", "")
+                final_summary = summary
                 emit("log", msg=f"FINISHED: {summary}", cls="l-ok")
                 emit("status", text="DONE", color="#98c379")
                 emit("sfx", name="done")
@@ -938,11 +1096,10 @@ def run_agent(goal):
             emit("status", text="CAP REACHED", color="#e5c07b")
             agent_line("I reached the step limit, sir. Raise it in settings and run again.")
     finally:
-        # ── STAGE 3 — restore: original sizes, HUD back, task's newest window on top ──
-        window_stage_end()
+        # ── STAGE 3 — restore and let the task model choose the final window ──
+        window_stage_end(model, goal, final_summary)
         BUSY["flag"] = False; STOP["flag"] = False
         emit("busy", on=False)
-        threading.Timer(1.5, island_hide).start()
 
 def idle_feed():
     while True:
@@ -1011,7 +1168,8 @@ _VOICE_FILLERS = {
 }
 _VOICE_NOISE = {
     "background noise", "noise", "music", "inaudible", "unintelligible",
-    "thanks for watching", "thank you for watching", "you", "the", "i"
+    "thanks for watching", "thank you for watching", "thank you", "thank u",
+    "thanks", "thankyou", "you", "the", "i"
 }
 _VOICE_TARGETLESS_ACTIONS = {
     "open", "launch", "start", "run", "go", "click", "double click", "right click",
@@ -1257,8 +1415,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     emit("log", msg=f"[settings] ignored unknown model {new[k]!r} for {k}", cls="l-err")
                     del new[k]
             if "voice_model" in new:
-                valid_voice_models = {m["id"] for m in voice_model_choices()}
-                if new["voice_model"] not in valid_voice_models:
+                # Validate against supported IDs, not only providers with a
+                # currently loaded key. A missing key should produce the
+                # voice task-panel error while preserving the user's choice.
+                if new["voice_model"] not in SUPPORTED_STT_MODELS:
+                    emit("log", msg=f"[settings] ignored unsupported speech model {new['voice_model']!r}", cls="l-err")
                     new["voice_model"] = "local:windows"
             SETTINGS.update(new)
             if "always_on_top" in new: apply_on_top(SETTINGS["always_on_top"])

@@ -23,6 +23,9 @@ THURSDAY is a Windows desktop AI assistant with voice input, chat, local command
 - Available AI speech-to-text models are shown in Settings → Voice when the provider key is available:
   - Groq `whisper-large-v3`
   - Groq `whisper-large-v3-turbo`
+  - DeepSeek `deepseek-asr`
+  - OpenAI `gpt-transcribe`
+- DeepSeek ASR is the recommended accuracy option; Groq Whisper is usually the fastest. Voice API failures and missing keys are written to and open the task panel with the provider/HTTP reason.
 - AI transcription receives raw microphone audio, then the transcript is sent through the normal local-brain and chat/command routing pipeline.
 - Text-to-speech uses OpenAI TTS in Auto mode when available, with Windows SAPI as the fallback. Local mode uses the selected Windows voice.
 - Closing Thursday or stopping speech clears queued/current speech.
@@ -55,7 +58,7 @@ The local brain handles many actions without an AI call, including:
 - Thursday can rearrange windows on startup if enabled.
 - During tasks it can minimize Thursday and all other open apps for a clean desktop screenshot.
 - Original window positions and sizes are restored after the task.
-- The most recently opened task window can be brought to the top.
+- At task completion, the agent model chooses which restored visible window should finish on top. It can select a reused window such as an already-open Notepad, not only a newly created window.
 - The Dynamic Island appears at the top of the screen when Thursday is minimized. It shows:
   - `TASK STARTED`
   - Current task step and progress
@@ -77,7 +80,7 @@ The local brain handles many actions without an AI call, including:
 | File | Purpose |
 |---|---|
 | `server.py` | HTTP backend, event bus, settings, voice routing, Dynamic Island, windows, and agent lifecycle |
-| `agent.py` | Provider integrations, model lists, screenshots, desktop tools, chat, and Groq transcription |
+| `agent.py` | Provider integrations, model lists, screenshots, desktop tools, chat, and hosted speech-to-text |
 | `intent.py` | CHAT vs COMMAND classification |
 | `local_brain.py` | Offline/local commands, browser workflows, library, weather, e-mail, and API search callback |
 | `voice.py` | Microphone capture, local Windows voice, TTS queue, chimes, and STT integration |
@@ -159,7 +162,7 @@ Provider roles are:
 | Provider | Used for |
 |---|---|
 | Groq | Fast chat, intent tie-break, and Whisper speech-to-text |
-| OpenAI | Chat/agent fallback and OpenAI TTS |
+| OpenAI | Chat/agent fallback, `gpt-transcribe` speech-to-text, and OpenAI TTS |
 | Gemini | Vision desktop-agent models when available |
 | DeepSeek | Cursor refinement and optional chat/agent fallback |
 | xAI Grok | Optional chat/agent provider |
@@ -167,7 +170,7 @@ Provider roles are:
 
 Keys can also be entered in Settings → Models → API keys. Thursday stores entered keys in `settings.json` and updates `.env` for the provider. Treat `settings.json` as sensitive if it contains a key.
 
-For AI voice transcription, add a valid `GROQ_API_KEY`, restart or reload the app, then choose a Groq Whisper model in Settings → Voice → Speech-to-text model.
+For AI voice transcription, add a valid `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, or `OPENAI_API_KEY`, restart or reload the app, then choose a hosted model in Settings → Voice → Speech-to-text model. DeepSeek `deepseek-asr` is the recommended accuracy option; Groq Whisper is usually fastest. GPT-4/GPT-4o transcription models are not offered by this build.
 
 ## Run
 
@@ -204,7 +207,7 @@ The script:
 1. Generates the multi-size `Thursday_icon.ico` from `assets/Thursday_logo.png`.
 2. Builds `dist/Thursday.exe` with PyInstaller.
 3. Copies the executable, `.env`, and `settings.json` to the Desktop.
-4. Creates a `THURSDAY.lnk` shortcut using the Thursday icon.
+4. Leaves only one desktop launcher: `Thursday.exe`. Older `THURSDAY.lnk` shortcuts created by previous builds are removed.
 
 Keep `.env` beside the built executable so hosted providers work after deployment.
 
@@ -213,8 +216,8 @@ Keep `.env` beside the built executable so hosted providers work after deploymen
 Settings are persisted in `settings.json` and can be changed in the HUD.
 
 - `autolisten`: microphone listening on/off; enabled by default for new installs.
-- `voice_model`: `local:windows` or a selected AI STT model such as `groq:whisper-large-v3-turbo`.
-- `show_island_when_minimized`: Dynamic Island visibility; enabled by default.
+- `voice_model`: `local:windows`, `groq:whisper-large-v3(-turbo)`, `deepseek:deepseek-asr`, or `openai:gpt-transcribe`. A valid selection remains saved in `settings.json` even when its provider key is unavailable; the task panel then explains the missing key.
+- `show_island_when_minimized`: Dynamic Island visibility; enabled by default. When a task window finishes on top, the island is shown only if this setting is enabled.
 - `tts`: speak replies on/off.
 - `tts_engine`: `auto` or `local`.
 - `mode`: `auto`, `chat`, or `command`.
@@ -225,6 +228,7 @@ Settings are persisted in `settings.json` and can be changed in the HUD.
 - `minimize_all_on_run`: minimize other visible apps before screenshots.
 - `restore_windows_after`: restore saved window positions and sizes.
 - `always_on_top`: keep Thursday above other windows; off by default.
+- `focus_opened_window`: let the task model choose the final foreground window; when off, Thursday remains on top.
 - `theme`: current visual theme.
 - `hud_visual`: `animation` or `video` screen-feed stage.
 
@@ -234,7 +238,7 @@ Settings are persisted in `settings.json` and can be changed in the HUD.
 
 1. Confirm Windows has a microphone input selected and permission is enabled.
 2. Confirm `sounddevice`, `numpy`, and `SpeechRecognition` are installed.
-3. For AI transcription, add `GROQ_API_KEY` and select a Groq Whisper model.
+3. For AI transcription, add the matching `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, or `OPENAI_API_KEY`, then select its model in Settings → Voice. DeepSeek ASR is recommended for accuracy; Groq Whisper is recommended for lowest latency.
 4. For local recognition, select `Windows / local recognition`.
 5. Run `python voice.py` for a basic backend availability check.
 
