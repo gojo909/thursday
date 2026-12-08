@@ -633,30 +633,40 @@ def ask_model(model_id: str, contents: list) -> dict:
     if provider not in OPENAI_ROOT:
         raise RuntimeError(f"unknown provider '{provider}'")
     msgs = _to_openai_messages(contents, bridge_images=(provider in ("deepseek", "groq", "local")))
-    body = {"model": model, "messages": msgs, "tools": _openai_tools()}
-    if _openai_allows_custom_params(provider, model):
-        body["temperature"] = 0.2
+    native_ollama = provider == "local" and "11434" in OPENAI_ROOT["local"]
+    if native_ollama:
+        # Ollama supports the same tool schema, but its native endpoint is more
+        # dependable than /v1/chat/completions on some Windows releases.
+        root = OPENAI_ROOT["local"].split("/v1/", 1)[0]
+        body = {"model": model, "messages": msgs, "tools": _openai_tools(),
+                "stream": False, "options": {"temperature": 0.2}}
+        r = requests.post(root + "/api/chat", json=body, timeout=120)
     else:
-        # GPT-5 / o-series: default temperature only. Reasoning tokens count as
-        # completion tokens, so leave generous headroom for thinking + one tool call.
-        body["max_completion_tokens"] = 4096
-    r = _openai_post(provider, KEYS[provider], body, timeout=120)
+        body = {"model": model, "messages": msgs, "tools": _openai_tools()}
+        if _openai_allows_custom_params(provider, model):
+            body["temperature"] = 0.2
+        else:
+            # GPT-5 / o-series: default temperature only. Reasoning tokens count as
+            # completion tokens, so leave generous headroom for thinking + one tool call.
+            body["max_completion_tokens"] = 4096
+        r = _openai_post(provider, KEYS[provider], body, timeout=120)
     if r.status_code != 200:
         raise RuntimeError(f"API {r.status_code}: {r.text[:500]}")
     data = r.json()
     LAST_RAW["json"] = data
-    msg = data["choices"][0]["message"]
+    msg = data["message"] if native_ollama else data["choices"][0]["message"]
     parts = []
     if msg.get("content"):
         parts.append({"text": msg["content"]})
     for tc in msg.get("tool_calls") or []:
+        raw_args = tc.get("function", {}).get("arguments") or {}
         try:
-            a = json.loads(tc["function"].get("arguments") or "{}")
+            a = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
         except Exception:
             a = {}
         parts.append({"function_call": {"name": tc["function"]["name"], "args": a}})
     if not parts:
-        finish = data["choices"][0].get("finish_reason", "?")
+        finish = "ollama" if native_ollama else data["choices"][0].get("finish_reason", "?")
         raise RuntimeError(f"empty response from {provider} (finish_reason={finish})")
     return {"role": "model", "parts": parts}
 
@@ -693,6 +703,23 @@ def chat(provider: str, model: str, key: str, system: str, text: str) -> str:
         return r.json()["candidates"][0]["content"]["parts"][0]["text"]
     if provider not in OPENAI_ROOT:
         raise RuntimeError(f"chat: unsupported provider '{provider}'")
+    # Ollama's native API is more reliable across Ollama Windows versions than
+    # its optional OpenAI-compatible model-list endpoint. Keep LM Studio and
+    # other local OpenAI-compatible servers on the existing path.
+    if provider == "local" and "11434" in OPENAI_ROOT["local"]:
+        root = OPENAI_ROOT["local"].split("/v1/", 1)[0]
+        native = {"model": model,
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": text}],
+                  "stream": False,
+                  "options": {"temperature": 0.6}}
+        r = requests.post(root + "/api/chat", json=native, timeout=120)
+        if r.status_code != 200:
+            raise RuntimeError(f"Ollama API {r.status_code}: {r.text[:300]}")
+        content = r.json().get("message", {}).get("content", "")
+        if not content:
+            raise RuntimeError("Ollama returned an empty response")
+        return content
     body = {"model": model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": text}]}

@@ -43,8 +43,9 @@ async function jpost(url, body) {
   const r = await fetch(url, { method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}) });
-  if (!r.ok) throw new Error("HTTP " + r.status);
-  return r.json();
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
 }
 
 /* ─────────────────────────── particle orb ────────────────────────────────
@@ -979,6 +980,22 @@ function bind() {
   // settings modal
   $("btnSetClose").onclick = closeSettings;
   $("btnSetSave").onclick = () => { saveSettings(); closeSettings(); };
+  $("btnLocalTest").onclick = async () => {
+    const state = $("localTestState");
+    state.textContent = "testing…";
+    try {
+      // Save first so the backend tests exactly what is shown in the form.
+      await saveSettings();
+      const d = await jpost(API + "/api/local/test", {});
+      state.textContent = d.message || "connected";
+      state.style.color = "var(--ok)";
+      toast("Local AI connection is ready.", "ok");
+    } catch (e) {
+      state.textContent = e.message || "connection failed";
+      state.style.color = "var(--err)";
+      toast(state.textContent, "err");
+    }
+  };
   document.querySelectorAll("#setTabs button").forEach(b => b.onclick = () => {
     document.querySelectorAll("#setTabs button").forEach(x => x.classList.toggle("on", x === b));
     document.querySelectorAll(".set-page").forEach(p =>

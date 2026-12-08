@@ -307,6 +307,10 @@
               <label class="row"><span>API key <em>Usually local (Ollama ignores this)</em></span>
                 <input id="s_local_api_key" type="password" placeholder="local">
               </label>
+              <div class="row local-test-row"><span>Connection</span>
+                <button class="mini-btn" id="btnLocalTest">Test local AI</button>
+                <span class="set-note" id="localTestState">not tested</span>
+              </div>
             </div>
             <label class="row"><span>Chat model <em>(conversation — Groq recommended)</em></span>
               <select id="s_model_chat"></select>

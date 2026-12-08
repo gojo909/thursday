@@ -170,6 +170,47 @@ Provider roles are:
 
 Keys can also be entered in Settings → Models → API keys. Thursday stores entered keys in `settings.json` and updates `.env` for the provider. Treat `settings.json` as sensitive if it contains a key.
 
+### Connect Thursday to Ollama
+
+Thursday can connect to any model installed in Ollama. The model name must match `ollama list` exactly. It uses Ollama's native local API for chat and command tool calls, so an internet connection or API key is not required.
+
+1. Install Ollama for Windows and start it. Ollama normally listens on `127.0.0.1:11434`. If `ollama serve` reports “address already in use”, Ollama is already running; do not start a second server.
+2. In PowerShell, download one or more models:
+
+```powershell
+ollama pull qwen3.5:4b
+# Optional examples — choose models that your PC can run:
+ollama pull llama3.2:3b
+ollama pull mistral:7b
+ollama pull qwen2.5:7b
+```
+
+3. Confirm the server and installed names:
+
+```powershell
+ollama list
+Invoke-WebRequest http://127.0.0.1:11434/api/tags -UseBasicParsing
+```
+
+The second command should return HTTP 200 and JSON containing your models.
+
+4. Start Thursday and open Settings → AI models.
+5. Enter `http://127.0.0.1:11434/v1` as the endpoint, the exact model name (for example `qwen3.5:4b`) as the local model, and `local` as the API key.
+6. Click **Test local AI**, set **Chat model** to the matching `local:<model-name>` entry, and save.
+7. Send a normal question. For a desktop command, use direct wording such as `open Notepad and type hello` or force Command mode with `do:`.
+
+Model compatibility:
+
+| Ollama model type | Chat | Desktop commands | Screenshot/vision tasks |
+|---|---:|---:|---:|
+| Small instruction/tool-capable models, such as `qwen3.5:4b` | Yes | Usually | Only if the model supports vision |
+| General text models, such as `llama3.2:3b`, `mistral:7b`, `qwen2.5:7b` | Yes | Depends on tool-calling support | No |
+| Vision models installed in Ollama | Yes | Depends on tool-calling support | Yes, if the model accepts images |
+
+Thursday sends desktop actions as tools (`click`, `type_text`, `open_app`, `browser_search`, and others). A model that only returns prose may answer a command without executing it; use a tool-capable model and keep **Agent model** set to the same local model. Local commands handled by Thursday's built-in brain—opening known apps, time, volume, and similar actions—do not need model tool calling.
+
+If chat works but commands do not, check both **Chat model** and **Agent model**, then try `do: open Notepad`. If Ollama is installed but not running, launch it from the Start menu or run `ollama serve` in a separate PowerShell window and leave that window open.
+
 For AI voice transcription, add a valid `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, or `OPENAI_API_KEY`, restart or reload the app, then choose a hosted model in Settings → Voice → Speech-to-text model. DeepSeek `deepseek-asr` is the recommended accuracy option; Groq Whisper is usually fastest. GPT-4/GPT-4o transcription models are not offered by this build.
 
 ## Run

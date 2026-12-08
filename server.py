@@ -1146,10 +1146,13 @@ def _handle_chat(text):
     if local:
         _local_side_effects(local)
         reply_with(local["reply"]); return
-    if ONLINE["internet"] is False and not local_brain.has_internet():
+    mid = pick_model("model_chat", "chat") or pick_model("model_agent", "agent")
+    # A configured local model must remain usable when the internet is down.
+    # The old guard ran before model selection and accidentally blocked Ollama.
+    if ONLINE["internet"] is False and not local_brain.has_internet() \
+            and not (mid and mid.startswith("local:")):
         Thursday_line("No internet connection, sir — I can only answer offline commands right now.", mode="chat")
         emit("status", text="NO INTERNET", color="#e5c07b"); return
-    mid = pick_model("model_chat", "chat") or pick_model("model_agent", "agent")
     if not mid:
         Thursday_line("I would need an API key for that question, sir. "
                     "Add one in the settings screen.", mode="chat"); return
@@ -1437,6 +1440,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": True, "settings": SETTINGS, "models": ALL_MODELS,
                                "voice_models": voice_model_choices(),
                                "providers": {p: (p in KEYS) for p in PROVIDERS}})
+        if path == "/api/local/test":
+            # Use Ollama's native model list; some Windows builds do not answer
+            # the optional OpenAI-compatible /v1/models route reliably.
+            base = str(SETTINGS.get("local_base_url", "")).rstrip("/")
+            model = str(SETTINGS.get("local_model", "")).strip()
+            if not base or not model:
+                return self._json({"ok": False, "error": "Enter a local endpoint and model first."}, 400)
+            try:
+                if "11434" in base:
+                    r = requests.get(base.split("/v1", 1)[0] + "/api/tags", timeout=8)
+                else:
+                    r = requests.get(base + "/models", timeout=8)
+                if r.status_code != 200:
+                    return self._json({"ok": False, "error": f"Local server returned HTTP {r.status_code}: {r.text[:180]}"}, 502)
+                payload = r.json()
+                names = ({str(x.get("name", "")) for x in payload.get("models", [])}
+                         if "11434" in base else
+                         {str(x.get("id", "")) for x in payload.get("data", [])})
+                if names and model not in names:
+                    return self._json({"ok": False, "error": f"Connected, but model '{model}' was not listed. Available: {', '.join(sorted(names))}"}, 400)
+                return self._json({"ok": True, "model": model, "message": f"Connected to the local server. Using {model}."})
+            except requests.RequestException as e:
+                return self._json({"ok": False, "error": f"Could not reach {base}: {e}"}, 502)
+            except (ValueError, KeyError) as e:
+                return self._json({"ok": False, "error": f"Local server returned an unexpected response: {e}"}, 502)
         if path == "/api/mic/start":
             r = mic_start()
             return self._json({"ok": r == "ok", "error": None if r == "ok" else r})
