@@ -1,4 +1,4 @@
-# THURSDAY 2.0
+# THURSDAY 
 
 THURSDAY is a Windows desktop AI assistant with voice input, chat, local commands, a screenshot-based desktop agent, a themed HUD, and a Dynamic Island task indicator.
 
