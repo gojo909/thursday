@@ -34,6 +34,11 @@ function toast(text, cls) {
   setTimeout(() => { t.style.opacity = "0"; t.style.transition = "opacity .3s"; }, 4200);
   setTimeout(() => t.remove(), 4600);
 }
+function setInternetStatus(online) {
+  if (online === false && S.internet !== false)
+    toast("No internet connection — local mode active.", "warn");
+  S.internet = online;
+}
 async function jget(url) {
   const r = await fetch(url, { cache: "no-store" });
   if (!r.ok) throw new Error("HTTP " + r.status);
@@ -361,15 +366,12 @@ async function ping() {
   try {
     const d = await jget(API + "/api/ping");
     backendUp();
-    S.internet = d.internet;
+    setInternetStatus(d.internet);
     S.providers = d.providers || {};
     S.models = d.models || [];
     S.voiceModels = d.voice_models || [{ id: "local:windows", label: "Windows / local recognition" }];
     $("stNet").textContent = d.internet === false ? "no internet" : "internet ok";
     setDot("dotNet", d.internet === false ? "warn" : "ok");
-    if (d.internet === false) {
-      toast("No internet connection — local commands only.", "warn");
-    }
     if (d.voice) $("stVoice").textContent = d.voice;
     if (d.user) $("stUser").textContent = (d.settings && d.settings.user_name) || d.user;
     if (d.settings_path) $("setPath").textContent = "memory: " + d.settings_path;
@@ -422,7 +424,7 @@ function handleEvent(ev) {
     case "status":
       setChip(ev.text || "", ev.color);
       if ((ev.text || "").toUpperCase().includes("NO INTERNET"))
-        toast("No internet connection", "warn");
+        setInternetStatus(false);
       break;
     case "alert":
       toast(ev.text || "", ev.level === "err" ? "err" : "warn");

@@ -196,7 +196,7 @@ The second command should return HTTP 200 and JSON containing your models.
 
 4. Start Thursday and open Settings → AI models.
 5. Enter `http://127.0.0.1:11434/v1` as the endpoint, the exact model name (for example `qwen3.5:4b`) as the local model, and `local` as the API key.
-6. Click **Test local AI**, set **Chat model** to the matching `local:<model-name>` entry, and save.
+6. Click **Test local AI** and save. Thursday automatically uses the configured local model for chat and commands when internet is unavailable; setting Chat model and Agent model to `local:<model-name>` keeps it selected even while online.
 7. Send a normal question. For a desktop command, use direct wording such as `open Notepad and type hello` or force Command mode with `do:`.
 
 Model compatibility:

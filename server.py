@@ -705,6 +705,10 @@ def screen_feed_shot():
 def pick_model(role_key, role):
     """Settings model for a role, with automatic provider fallback.
     A saved model is only used if it still exists in ALL_MODELS AND its provider has a key."""
+    if ONLINE["internet"] is False and "local" in KEYS:
+        local_model = next((m for m in ALL_MODELS if m.startswith("local:")), None)
+        if local_model:
+            return local_model
     want = SETTINGS.get(role_key)
     if want and want in ALL_MODELS and want.split(":", 1)[0] in KEYS:
         return want
@@ -739,16 +743,18 @@ def refresh_internet():
     ONLINE["internet"] = local_brain.has_internet()
     if ONLINE["internet"] is False:
         emit("status", text="NO INTERNET", color="#e5c07b")
-        emit("alert", level="warn", text="No internet connection — local commands only.")
-        voice.announce("alert", "No internet connection detected, sir. Local commands only.")
+        offline_message = ("No internet connection detected, sir. Local AI and commands remain available."
+                           if "local" in KEYS else
+                           "No internet connection detected, sir. Local commands only.")
+        voice.announce("alert", offline_message)
     return ONLINE["internet"]
 
 def net_watchdog():
-    """Failsafe loop: while Thursday is offline it keeps probing every 15 s and
+    """Failsafe loop: while Thursday is offline it keeps probing every 100 s and
     announces the moment the internet (and the AI backends) come back.
     Until then EVERY request falls back to the local brain automatically."""
     while True:
-        time.sleep(15)
+        time.sleep(100)
         try:
             up = local_brain.has_internet()
         except Exception:
@@ -760,7 +766,8 @@ def net_watchdog():
             voice.announce("done", "Internet connection restored, sir. AI backends are back online.")
         elif up and ONLINE["internet"] is None:
             ONLINE["internet"] = True
-        elif not up and ONLINE["internet"] is False:
+        elif not up and ONLINE["internet"] is True:
+            ONLINE["internet"] = False
             emit("status", text="NO INTERNET", color="#e5c07b")
 
 def _local_side_effects(local):
@@ -778,7 +785,9 @@ def failsafe_report():
     line = f"Welcome back, {name}." if name else "Welcome back."
     line += " THURSDAY two point zero is online."
     if net is False:
-        line += " No internet connection. Local commands only, sir."
+        line += (" No internet connection. Local AI and commands remain available, sir."
+                 if "local" in KEYS else
+                 " No internet connection. Local commands only, sir.")
         emit("status", text="NO INTERNET", color="#e5c07b")
     elif not KEYS:
         line += " Could not connect to API key. Simple local commands still work, sir."
@@ -1019,11 +1028,21 @@ def run_agent(goal):
             emit("shot", b64=img_b64)
             try:
                 content = ask_model(model, contents)
-            except RuntimeError as e:
-                api_error_ui(e, "command"); return
             except Exception as e:
-                emit("alert", level="err", text=f"Unexpected error: {e}")
-                agent_line("I have hit an unexpected fault, sir."); return
+                if not model.startswith("local:") and "local" in KEYS \
+                        and not local_brain.has_internet():
+                    ONLINE["internet"] = False
+                    emit("status", text="NO INTERNET", color="#e5c07b")
+                    model = pick_model("model_agent", "agent")
+                    try:
+                        content = ask_model(model, contents)
+                    except Exception as local_error:
+                        api_error_ui(local_error, "command"); return
+                elif isinstance(e, RuntimeError):
+                    api_error_ui(e, "command"); return
+                else:
+                    emit("alert", level="err", text=f"Unexpected error: {e}")
+                    agent_line("I have hit an unexpected fault, sir."); return
 
             contents.append(content)
             calls, sig = [], None
@@ -1149,8 +1168,8 @@ def _handle_chat(text):
     mid = pick_model("model_chat", "chat") or pick_model("model_agent", "agent")
     # A configured local model must remain usable when the internet is down.
     # The old guard ran before model selection and accidentally blocked Ollama.
-    if ONLINE["internet"] is False and not local_brain.has_internet() \
-            and not (mid and mid.startswith("local:")):
+    if ONLINE["internet"] is False and not (mid and mid.startswith("local:")) \
+            and not local_brain.has_internet():
         Thursday_line("No internet connection, sir — I can only answer offline commands right now.", mode="chat")
         emit("status", text="NO INTERNET", color="#e5c07b"); return
     if not mid:
@@ -1162,7 +1181,19 @@ def _handle_chat(text):
         reply_with(chat(prov, model, KEYS[prov], CHAT_PERSONA, history_prompt()))
         emit("status", text="READY", color="#2ed573")
     except Exception as e:
-        api_error_ui(e, "chat"); emit("status", text="READY", color="#2ed573")
+        if prov != "local" and "local" in KEYS and not local_brain.has_internet():
+            ONLINE["internet"] = False
+            emit("status", text="NO INTERNET", color="#e5c07b")
+            local_mid = pick_model("model_chat", "chat") or pick_model("model_agent", "agent")
+            try:
+                local_provider, local_model = local_mid.split(":", 1)
+                reply_with(chat(local_provider, local_model, KEYS[local_provider],
+                                CHAT_PERSONA, history_prompt()))
+            except Exception as local_error:
+                api_error_ui(local_error, "chat")
+        else:
+            api_error_ui(e, "chat")
+        emit("status", text="READY", color="#2ed573")
 
 # ---------------------------------------------------------------- ONE entry point: chat or command?
 _VOICE_FILLERS = {
@@ -1259,7 +1290,7 @@ def start_agent_goal(goal):
         Thursday_line(local["reply"])
         emit("status", text="DONE", color="#98c379"); emit("sfx", name="done")
         return True
-    if ONLINE["internet"] is False and not refresh_internet():
+    if ONLINE["internet"] is False and "local" not in KEYS and not refresh_internet():
         Thursday_line("I cannot reach any AI backend — there is no internet connection, sir.")
         return False
     if not KEYS:
