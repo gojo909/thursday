@@ -174,7 +174,7 @@ Keys can also be entered in Settings → Models → API keys. Thursday stores en
 
 Thursday can connect to any model installed in Ollama. The model name must match `ollama list` exactly. It uses Ollama's native local API for chat and command tool calls, so an internet connection or API key is not required.
 
-1. Install Ollama for Windows and start it. Ollama normally listens on `127.0.0.1:11434`. If `ollama serve` reports “address already in use”, Ollama is already running; do not start a second server.
+1. Install Ollama for Windows and start it. Ollama normally listens on `127.0.0.1:11434`. If `ollama server` reports “address already in use”, Ollama is already running; do not start a second server.
 2. In PowerShell, download one or more models:
 
 ```powershell
