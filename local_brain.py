@@ -4,7 +4,11 @@ Zero pip dependencies: system control via ctypes/PowerShell/netsh,
 frankfurter.app, MyMemory, Google News RSS, ipify).
 """
 import ctypes, datetime, html, json, math, os, platform, random, re, socket, string
-import subprocess, threading, urllib.parse, urllib.request, webbrowser
+import subprocess, threading, time, urllib.parse, urllib.request, webbrowser
+
+from thursday_log import get_logger
+
+LOG = get_logger("local_brain")
 
 APPS = {
     "notepad": "notepad", "calculator": "calc", "calc": "calc", "paint": "mspaint",
@@ -335,6 +339,21 @@ def _wifi_passwords():
     except Exception:
         return "I could not read the Wi-Fi profiles, sir."
 
+def _do_shutdown():
+    subprocess.Popen(["shutdown", "/s", "/t", "60"])
+    return {"reply": "Shutting down in 60 seconds, sir. Say “cancel shutdown” to abort."}
+
+def _do_restart():
+    subprocess.Popen(["shutdown", "/r", "/t", "60"])
+    return {"reply": "Restarting in 60 seconds, sir. Say “cancel shutdown” to abort."}
+
+def _do_empty_bin():
+    try:
+        _ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue")
+        return {"reply": "The recycle bin has been emptied, sir."}
+    except Exception:
+        return {"reply": "I could not empty the recycle bin, sir."}
+
 def _to_seconds(n, unit):
     u = unit.lower()
     if u.startswith("h"):
@@ -343,22 +362,123 @@ def _to_seconds(n, unit):
         return n * 60
     return n
 
+# ===================== persistent reminders =====================
+# Reminders survive restarts: they are stored in %LOCALAPPDATA%\Thursday\reminders.json
+# and rescheduled by start_reminder_service() when the app starts.
+_REM_DIR = os.path.join(os.environ.get("LOCALAPPDATA")
+                        or os.path.join(os.path.expanduser("~"), ".thursday"), "Thursday")
+REMINDERS_FILE = os.path.join(_REM_DIR, "reminders.json")
+_REM = {"items": [], "timers": {}, "lock": threading.Lock(), "loaded": False}
+
+def _rem_key(item):
+    return item["due"].isoformat(timespec="seconds") + "|" + item["label"]
+
+def _rem_save():
+    with _REM["lock"]:
+        rows = [{"due": it["due"].isoformat(timespec="seconds"), "label": it["label"]}
+                for it in _REM["items"]]
+    try:
+        os.makedirs(_REM_DIR, exist_ok=True)
+        tmp = REMINDERS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rows, f, indent=2)
+        os.replace(tmp, REMINDERS_FILE)
+    except Exception:
+        pass
+
+def _rem_ring(label):
+    try:
+        import winsound
+        for _ in range(3):
+            winsound.Beep(1200, 350); winsound.Beep(900, 350)
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            0, "Time is up, sir." + (f"  ({label})" if label else ""), "THURSDAY", 0x40)
+    except Exception:
+        pass
+
+def _rem_fire(key, label):
+    with _REM["lock"]:
+        _REM["timers"].pop(key, None)
+        _REM["items"] = [it for it in _REM["items"] if _rem_key(it) != key]
+    _rem_save()
+    _rem_ring(label)
+
+def _rem_schedule(item):
+    key = _rem_key(item)
+    delay = max(0.0, (item["due"] - datetime.datetime.now()).total_seconds())
+    with _REM["lock"]:
+        if key in _REM["timers"]:
+            return
+        if not any(_rem_key(x) == key for x in _REM["items"]):
+            _REM["items"].append(item)
+        timer = threading.Timer(delay, _rem_fire, args=(key, item["label"]))
+        timer.daemon = True
+        _REM["timers"][key] = timer
+    timer.start()
+
+def add_reminder(when, label=""):
+    """Schedule + persist one reminder. Returns the stored item."""
+    item = {"due": when.replace(microsecond=0), "label": (label or "").strip()}
+    _rem_schedule(item)
+    _rem_save()
+    return item
+
+def start_reminder_service():
+    """Reload saved reminders (called once at app startup, never on import)."""
+    with _REM["lock"]:
+        if _REM["loaded"]:
+            return
+        _REM["loaded"] = True
+    try:
+        with open(REMINDERS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return
+    for row in saved if isinstance(saved, list) else []:
+        try:
+            _rem_schedule({"due": datetime.datetime.fromisoformat(row["due"]),
+                           "label": str(row.get("label", ""))})
+        except (KeyError, TypeError, ValueError):
+            continue
+
+def _parse_when(t, now=None):
+    """Understand 'in 10 minutes', 'at 9', 'at 6:30 pm', 'tomorrow at 9', 'on friday at 10'."""
+    now = now or datetime.datetime.now()
+    m = re.search(r"\bin\s+(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", t)
+    if m:
+        return now + datetime.timedelta(seconds=_to_seconds(int(m.group(1)), m.group(2)))
+    m = (re.search(r"\b(?:at|by)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", t)
+         or re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", t))
+    if m:
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        if ampm == "am" and hour == 12:
+            hour = 0
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            return None
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if re.search(r"\btomorrow\b", t):
+            target += datetime.timedelta(days=1)
+        else:
+            wd = re.search(r"\b(?:on|next)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", t)
+            if wd:
+                names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+                ahead = (names.index(wd.group(1)) - now.weekday()) % 7 or 7
+                target += datetime.timedelta(days=ahead)
+            elif target <= now:
+                target += datetime.timedelta(days=1)
+        return target
+    if re.search(r"\btomorrow\b", t):
+        return datetime.datetime.combine(now.date() + datetime.timedelta(days=1),
+                                         datetime.time(9, 0))
+    return None
+
 def _timer(seconds, label=""):
-    def ring():
-        try:
-            import winsound
-            for _ in range(3):
-                winsound.Beep(1200, 350); winsound.Beep(900, 350)
-        except Exception:
-            pass
-        try:
-            ctypes.windll.user32.MessageBoxW(
-                0, "Time is up, sir." + (f"  ({label})" if label else ""), "THURSDAY", 0x40)
-        except Exception:
-            pass
-    th = threading.Timer(seconds, ring)
-    th.daemon = True
-    th.start()
+    add_reminder(datetime.datetime.now() + datetime.timedelta(seconds=seconds), label)
 
 def _define(word):
     if not has_internet():
@@ -407,17 +527,60 @@ def _convert(value, u_from, u_to):
 
 # ===================== user profile (synced from settings.json by server.py) =====================
 PROFILE = {"user_name": "", "user_email": "", "user_phone": "", "formspree_id": ""}
+PERMS = {"allow_destructive": False}
 
 def set_profile(s):
     """server.py keeps this in sync with settings.json — the memory for ALL user info.
     Unconditional: clearing a field in Settings must also clear it in the brain."""
     for k in PROFILE:
         PROFILE[k] = str(s.get(k) or "").strip()
+    PERMS["allow_destructive"] = bool(s.get("allow_destructive", False))
+
+# ---- one confirmation gate for every destructive local action ----
+_CONFIRM = {"action": None, "label": "", "until": 0.0}
+
+def _needs_confirm(label, action):
+    """Ask before shutdown / delete / send / credential disclosure, unless the
+    user enabled 'Allow destructive actions' in Settings."""
+    if PERMS["allow_destructive"]:
+        return action()
+    _CONFIRM.update(action=action, label=label, until=time.time() + 90)
+    return {"reply": f"{label}, sir. Say “confirm” to proceed, or “cancel”."}
+
+def _take_confirm(t):
+    """Consume a yes/no answer for a pending action. None = handle the line normally."""
+    if not _CONFIRM["action"]:
+        return None
+    if time.time() > _CONFIRM["until"]:
+        _CONFIRM.update(action=None, label="", until=0.0)
+        return {"reply": "That request expired, sir. Ask me again."} \
+            if re.match(r"^(?:yes|confirm|do it|go ahead|proceed|yep|yeah)\b", t) else None
+    if re.match(r"^(?:yes|confirm|do it|go ahead|proceed|yep|yeah)\b", t):
+        action = _CONFIRM["action"]
+        _CONFIRM.update(action=None, label="", until=0.0)
+        return action()
+    if re.match(r"^(?:no|cancel|stop|abort|never\s?mind)\b", t):
+        _CONFIRM.update(action=None, label="", until=0.0)
+        return {"reply": "Cancelled, sir."}
+    _CONFIRM.update(action=None, label="", until=0.0)   # subject changed: drop it
+    return None
 
 def _browserish(t):
     """True when the line is clearly a web/search command — Q&A handlers step aside
     so 'open google and search weather today' reaches the browser, not the weather brain."""
     return bool(re.search(r"\b(?:search|look\s?up|youtube|google|browser)\b", t))
+
+_CHAIN_ACTION = re.compile(
+    r"\b(?:and|then|,)\s*(?:then\s+)?(?:open|type|write|click|press|search|play|close|"
+    r"switch|go\s+to|navigate|send|copy|paste)\b", re.I)
+_LEAD_ACTION = re.compile(
+    r"^(?:type|write|click|double[- ]?click|right[- ]?click|press|scroll|drag)\b", re.I)
+
+def _actionful(t):
+    """True when the line is (part of) a desktop action chain.  Informational
+    rules must then step aside: 'open notepad and type the time' is a command,
+    not a request for the clock."""
+    return bool(_CHAIN_ACTION.search(t) or _LEAD_ACTION.match(t))
 
 # ===================== device library: every app + file Thursday knows =====================
 # Scanned in a background thread the moment Thursday opens, and on demand.
@@ -488,7 +651,7 @@ def scan_library():
                         if os.path.isfile(p):
                             files.setdefault(os.path.splitext(f)[0].lower(), p)
     except Exception:
-        pass
+        LOG.exception("library scan failed")
     with _LIB_LOCK:
         LIB["apps"], LIB["files"] = apps, files
         LIB["scanned"], LIB["scanning"] = True, False
@@ -556,6 +719,9 @@ def _send_email(to, subject, body):
 def try_local(text):
     """Returns {'reply': str} if handled without the AI API, else None (send to AI)."""
     t = " ".join(text.lower().split()).strip(" ?.!")
+    confirmed = _take_confirm(t)
+    if confirmed is not None:
+        return confirmed
 
     # ---------- identity & small talk ----------
     if re.fullmatch(r"(hello|hi|hey|yo|hiya|good (morning|afternoon|evening))( Thursday)?", t):
@@ -577,11 +743,20 @@ def try_local(text):
     if re.search(r"\b(quote|inspir|motivat)\w*", t):
         return {"reply": random.choice(QUOTES)}
 
-    # ---------- time / date / timers ----------
-    if re.search(r"\btime\b", t) and "timer" not in t and not _browserish(t):
-        return {"reply": f"It is {datetime.datetime.now().strftime('%I:%M %p')}, sir."}
-    if re.search(r"\b(date|what day)\b", t) and not _browserish(t):
-        return {"reply": f"Today is {datetime.datetime.now().strftime('%A, %d %B %Y')}, sir."}
+    # ---------- reminders / timers (persisted across restarts) ----------
+    if re.match(r"^(?:remind me|set a reminder|reminder|remember to)\b", t):
+        when = _parse_when(t)
+        if when:
+            rest = re.sub(r"^(?:remind me|set a reminder|reminder|remember to)\b", "", t)
+            rest = re.sub(r"^(?:to|that|about)\s+", "", rest.strip())
+            label = re.sub(r"\b(?:in\s+\d+\s*\w+|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+                           r"tomorrow|on\s+\w+day|by\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b.*$",
+                           "", rest).strip(" ,.")
+            add_reminder(when, label)
+            nice = when.strftime("%A at %H:%M")
+            return {"reply": (f"Very well, sir — I will remind you to {label} on {nice}."
+                              if label else f"Reminder set for {nice}, sir.")}
+        return {"reply": "When shall I remind you, sir? For example: “remind me to call mum in 10 minutes”."}
     m = re.search(r"(?:set a timer for|timer(?: for)?|remind me in)\s+(\d+)\s*"
                   r"(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b"
                   r"(?:\s+(?:to|that|for)\s+(.+))?", t)
@@ -593,8 +768,14 @@ def try_local(text):
         return {"reply": (f"Very well, sir — I will remind you to {label} in {span}."
                           if label else f"Timer set for {span}, sir. I will chime.")}
 
+    # ---------- time / date ----------
+    if re.search(r"\btime\b", t) and "timer" not in t and not _browserish(t) and not _actionful(t):
+        return {"reply": f"It is {datetime.datetime.now().strftime('%I:%M %p')}, sir."}
+    if re.search(r"\b(date|what day)\b", t) and not _browserish(t) and not _actionful(t):
+        return {"reply": f"Today is {datetime.datetime.now().strftime('%A, %d %B %Y')}, sir."}
+
     # ---------- weather ----------
-    if "weather" in t and not _browserish(t):
+    if "weather" in t and not _browserish(t) and not _actionful(t):
         m = re.search(r"weather(?:\s+(?:in|for|at)\s+(.+))?", t)
         return _weather((m.group(1) or "auto").strip(" ?."))
 
@@ -633,22 +814,24 @@ def try_local(text):
             return {"reply": "I could not change the brightness, sir."}
 
     # ---------- screenshot ----------
-    if "screenshot" in t:
+    if "screenshot" in t and not _actionful(t):
         try:
             return {"reply": f"Screenshot saved to {_screenshot()}, sir."}
         except Exception:
             return {"reply": "I am afraid the screenshot failed, sir."}
 
     # ---------- battery / system info / IP / Wi-Fi ----------
-    if re.search(r"\bbattery\b", t) and not _browserish(t):
+    if re.search(r"\bbattery\b", t) and not _browserish(t) and not _actionful(t):
         return {"reply": _battery()}
-    if re.search(r"\b(specs?|system info|memory usage)\b", t) or "how much ram" in t:
+    if (re.search(r"\b(specs?|system info|memory usage)\b", t) or "how much ram" in t) \
+            and not _actionful(t):
         return {"reply": _sysinfo()}
-    if re.search(r"\bip\b", t):
+    if re.search(r"\bip\b", t) and not _actionful(t):
         local, public = _ip()
         return {"reply": f"Local IP {local}, public IP {public}, sir."}
     if re.search(r"wi[\s-]*fi.{0,25}\b(?:password|passkey|pass|key)\b", t):
-        return {"reply": _wifi_passwords()}
+        return _needs_confirm("I am about to reveal your saved Wi-Fi passwords",
+                              lambda: {"reply": _wifi_passwords()})
 
     # ---------- clipboard / recycle bin / speed test ----------
     if re.search(r"(?:read|check|show|what'?s in|paste)\b.{0,20}\bclipboard\b", t):
@@ -659,11 +842,7 @@ def try_local(text):
         return {"reply": (f"The clipboard reads: “{content[:280]}”, sir."
                           if content else "The clipboard is empty, sir.")}
     if re.search(r"\b(?:empty|clear|clean|purge)\b", t) and re.search(r"\b(?:recycle ?bin|trash|garbage)\b", t):
-        try:
-            _ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue")
-            return {"reply": "The recycle bin has been emptied, sir."}
-        except Exception:
-            return {"reply": "I could not empty the recycle bin, sir."}
+        return _needs_confirm("I am about to empty the recycle bin", _do_empty_bin)
     if re.search(r"speed\s?test", t):
         webbrowser.open("https://fast.com")
         return {"reply": "Running a speed test in your browser, sir."}
@@ -674,11 +853,9 @@ def try_local(text):
         return {"reply": "Shutdown aborted, sir."}
     if (re.search(r"\bshut ?down\b|\bpower off\b|"
                   r"(?:power|turn|shut) (?:off|down) (?:the )?(?:pc|computer|system|laptop|machine|windows)", t)):
-        subprocess.Popen(["shutdown", "/s", "/t", "60"])
-        return {"reply": "Shutting down in 60 seconds, sir. Say “cancel shutdown” to abort."}
+        return _needs_confirm("I am about to shut down this PC in 60 seconds", _do_shutdown)
     if re.search(r"\b(?:restart|reboot)\b", t) and "explorer" not in t:
-        subprocess.Popen(["shutdown", "/r", "/t", "60"])
-        return {"reply": "Restarting in 60 seconds, sir. Say “cancel shutdown” to abort."}
+        return _needs_confirm("I am about to restart this PC in 60 seconds", _do_restart)
     if re.fullmatch(r"(?:go to |goto )?sleep(?: now| mode)?", t) or \
             re.search(r"put (?:the )?(?:pc|computer|machine) to sleep", t):
         subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
@@ -793,6 +970,9 @@ def try_local(text):
                              f"“send email to name@address saying …”."}
         if not rest:
             return {"reply": "What shall the e-mail say, sir?"}
+        if PROFILE.get("formspree_id"):
+            return _needs_confirm(f"I am about to send that e-mail to {to}",
+                                  lambda: _send_email(to, rest[:120], rest))
         return _send_email(to, rest[:120], rest)
     if re.fullmatch(r"(?:set\s?up|configure|change|update)\s+(?:my\s+)?e-?mail(?:\s+settings)?", t):
         return {"need_email_setup": True, "reply": "Opening your e-mail setup, sir."}
@@ -822,16 +1002,8 @@ def try_local(text):
         threading.Thread(target=scan_library, daemon=True).start()
         return {"reply": "Indexing your apps and files now, sir — give me a moment."}
 
-    # ---------- YouTube ----------
-    m = (re.search(r"youtube\s+(?:and\s+)?(?:search|look up|find)\s+(?:for\s+)?(.+)", t)
-         or re.search(r"(?:search|find)\s+(.+?)\s+(?:on|in)\s+youtube", t)
-         or re.search(r"play\s+(.+?)\s+on\s+youtube", t))
-    if m:
-        q = m.group(1).strip(" ?.")
-        webbrowser.open("https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(q))
-        return {"reply": f"Searching YouTube for {q}, sir."}
     # ---------- Google search ----------
-    m = re.search(r"^(?:search(?:\s+for)?|google)\s+(.+)$", t)
+    m = re.search(r"^search(?:\s+for)?\s+(.+)$", t)
     if m and "youtube" not in t:
         q = m.group(1).strip(" ?.")
         reply = _api_lookup(f"Search the web for: {q}")
@@ -842,6 +1014,8 @@ def try_local(text):
     m = re.match(r"^(?:open|launch|start|run)\s+(.+)$", t)
     if m:
         target = re.sub(r"^(?:my|the)\s+", "", m.group(1).strip(" ."))
+        if re.search(r"\b(?:and|then)\b", target):
+            return None                       # multi-step desktop task -> the AI agent
         if target in APPS:
             _launch(APPS[target]); return {"reply": f"Opening {target} for you, sir."}
         if target in SITES:
@@ -914,13 +1088,13 @@ def try_local(text):
             return None
 
     # ---------- news (before wiki so "what is the news" lands here) ----------
-    if re.search(r"\b(?:news|headlines)\b", t):
+    if re.search(r"\b(?:news|headlines)\b", t) and not _actionful(t):
         return {"reply": _news()}
 
     # ---------- knowledge lookup: use the configured API, never a hard-wired site ----------
     m = (re.match(r"(?:who|what|where|when)\s+(?:is|are|was|were)\s+(.+)", t)
          or re.match(r"tell me about\s+(.+)", t))
-    if m and m.group(1).strip() not in ("you", "u", "it", "that", "this", "they", "there"):
+    if m and not _actionful(t) and m.group(1).strip() not in ("you", "u", "it", "that", "this", "they", "there"):
         query = m.group(0).strip()
         reply = _api_lookup(query)
         if reply:

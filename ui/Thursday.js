@@ -11,6 +11,8 @@
 
 const $ = id => document.getElementById(id);
 const API = "";   // same origin
+const TOKEN = (document.querySelector('meta[name="thursday-token"]') || {}).content || "";
+const AUTH = TOKEN ? { "X-Thursday-Token": TOKEN } : {};
 const THEMES = ["arc", "carbon", "iron", "stealth", "war", "holo", "ember"];
 const normalizeTheme = theme => THEMES.includes(theme) ? theme : "arc";
 
@@ -35,244 +37,25 @@ function toast(text, cls) {
   setTimeout(() => t.remove(), 4600);
 }
 async function jget(url) {
-  const r = await fetch(url, { cache: "no-store" });
+  const r = await fetch(url, { cache: "no-store", headers: AUTH });
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
 async function jpost(url, body) {
   const r = await fetch(url, { method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: Object.assign({ "Content-Type": "application/json" }, AUTH),
     body: JSON.stringify(body || {}) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
 }
 
-/* ─────────────────────────── particle orb ────────────────────────────────
-   A lightweight canvas field replaces the old ring/core animation. The dots
-   rotate, breathe, and ripple more strongly while Thursday is working. */
-function cssRgb(value) {
-  const m = (value || "").trim().match(/^#([0-9a-f]{6})$/i);
-  if (!m) return [120, 220, 240];
-  return [parseInt(m[1].slice(0, 2), 16), parseInt(m[1].slice(2, 4), 16), parseInt(m[1].slice(4, 6), 16)];
-}
-function rgba(rgb, alpha) { return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`; }
-
-function initCanvasOrb(viz) {
-  const canvas = viz.querySelector(".viz-canvas");
-  if (!canvas || canvas._orbReady) return;
-  canvas._orbReady = true;
-  const ctx = canvas.getContext("2d");
-  const particles = [];
-  const count = 720;
-  for (let i = 0; i < count; i++) {
-    const theta = Math.random() * Math.PI * 2;
-    const u = Math.random() * 2 - 1;
-    const ring = Math.sqrt(1 - u * u);
-    const shell = Math.random() < .78 ? .72 + Math.random() * .3 : .12 + Math.random() * .62;
-    particles.push({
-      x: ring * Math.cos(theta) * shell,
-      y: u * shell,
-      z: ring * Math.sin(theta) * shell,
-      phase: Math.random() * Math.PI * 2,
-      speed: .45 + Math.random() * 1.4,
-      size: .45 + Math.random() * 1.2,
-      tint: Math.random() < .2,
-    });
-  }
-  let lastW = 0, lastH = 0, dpr = 1;
-
-  function frame(ms) {
-    if (!document.body.contains(viz)) return;
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, rect.width), h = Math.max(1, rect.height);
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (w !== lastW || h !== lastH) {
-      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-      lastW = w; lastH = h;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
-    const root = getComputedStyle(document.body);
-    const cyan = cssRgb(root.getPropertyValue("--accent2"));
-    const warm = cssRgb(root.getPropertyValue("--accent"));
-    const ok = cssRgb(root.getPropertyValue("--ok"));
-    const busy = viz.classList.contains("busy");
-    const speaking = viz.classList.contains("speaking");
-    const listening = viz.classList.contains("listening");
-    const motion = busy ? .105 : speaking ? .072 : listening ? .052 : .026;
-    const spin = ms * .00012 * (busy ? 2.2 : speaking ? 1.45 : 1);
-    const cx = w / 2, cy = h / 2, radius = Math.min(w, h) * .405;
-    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius * 1.12);
-    const glowRgb = listening ? ok : cyan;
-    glow.addColorStop(0, rgba(glowRgb, busy ? .2 : .12));
-    glow.addColorStop(.52, rgba(glowRgb, .055));
-    glow.addColorStop(1, rgba(glowRgb, 0));
-    ctx.fillStyle = glow;
-    ctx.beginPath(); ctx.arc(cx, cy, radius * 1.16, 0, Math.PI * 2); ctx.fill();
-
-    const projected = particles.map(p => {
-      const wave = Math.sin(ms * .001 * p.speed + p.phase) * motion * (0.35 + p.z * .45);
-      const pulse = p.x * (1 + wave) + Math.sin(ms * .0007 + p.phase) * motion * .18;
-      const py = p.y * (1 + wave) + Math.cos(ms * .0006 + p.phase * 1.7) * motion * .16;
-      const angle = spin + p.phase * .025;
-      const x = pulse * Math.cos(angle) - p.z * Math.sin(angle);
-      const z = pulse * Math.sin(angle) + p.z * Math.cos(angle);
-      const perspective = 1 / (1.18 - z * .34);
-      return { x: cx + x * radius * perspective, y: cy + py * radius * perspective,
-        z, size: p.size * perspective, phase: p.phase, tint: p.tint };
-    }).sort((a, b) => a.z - b.z);
-
-    for (const p of projected) {
-      const depth = Math.max(.08, (p.z + 1) / 2);
-      const alpha = Math.min(.98, .16 + depth * .78);
-      const color = p.tint ? warm : glowRgb;
-      ctx.fillStyle = rgba(color, alpha);
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, Math.max(.35, p.size * (busy ? 1.08 : 1)), 0, Math.PI * 2);
-      ctx.fill();
-    }
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
-}
-function initThreeOrb(viz) {
-  const canvas = viz.querySelector(".viz-canvas");
-  if (!canvas || canvas._orbReady) return;
-  const T = window.THREE;
-  if (!T) { initCanvasOrb(viz); return; }
-  try {
-    canvas._orbReady = true;
-    const scene = new T.Scene();
-    const camera = new T.PerspectiveCamera(34, 1, .1, 20);
-    camera.position.z = 4.25;
-    const renderer = new T.WebGLRenderer({ canvas, alpha: true, antialias: true,
-      powerPreference: "high-performance" });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setClearColor(0x000000, 0);
-    const orb = new T.Group();
-    scene.add(orb);
-    const count = 2100;
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
-    const base = new Float32Array(count * 3);
-    const phases = new Float32Array(count);
-    const speeds = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      const theta = Math.random() * Math.PI * 2;
-      const u = Math.random() * 2 - 1;
-      const ring = Math.sqrt(1 - u * u);
-      const shell = Math.random() < .84 ? .67 + Math.random() * .38 : .12 + Math.random() * .58;
-      const j = i * 3;
-      base[j] = ring * Math.cos(theta) * shell;
-      base[j + 1] = u * shell;
-      base[j + 2] = ring * Math.sin(theta) * shell;
-      positions[j] = base[j]; positions[j + 1] = base[j + 1]; positions[j + 2] = base[j + 2];
-      phases[i] = Math.random() * Math.PI * 2;
-      speeds[i] = .45 + Math.random() * 1.6;
-    }
-    const geometry = new T.BufferGeometry();
-    const positionAttr = new T.BufferAttribute(positions, 3);
-    geometry.setAttribute("position", positionAttr);
-    geometry.setAttribute("color", new T.BufferAttribute(colors, 3));
-    const material = new T.PointsMaterial({ size: .058, vertexColors: true, transparent: true,
-      opacity: .92, depthWrite: false, blending: T.AdditiveBlending, sizeAttenuation: true });
-    const points = new T.Points(geometry, material);
-    orb.add(points);
-
-    const innerGeometry = new T.BufferGeometry();
-    const innerCount = 650, innerPositions = new Float32Array(innerCount * 3);
-    for (let i = 0; i < innerCount; i++) {
-      const theta = Math.random() * Math.PI * 2, u = Math.random() * 2 - 1;
-      const ring = Math.sqrt(1 - u * u), r = .08 + Math.random() * .7, j = i * 3;
-      innerPositions[j] = ring * Math.cos(theta) * r;
-      innerPositions[j + 1] = u * r;
-      innerPositions[j + 2] = ring * Math.sin(theta) * r;
-    }
-    innerGeometry.setAttribute("position", new T.BufferAttribute(innerPositions, 3));
-    const innerMaterial = new T.PointsMaterial({ size: .035, color: 0x8eeeff, transparent: true,
-      opacity: .3, depthWrite: false, blending: T.AdditiveBlending, sizeAttenuation: true });
-    const innerPoints = new T.Points(innerGeometry, innerMaterial);
-    orb.add(innerPoints);
-
-    const core = new T.Mesh(new T.SphereGeometry(.47, 32, 32), new T.MeshBasicMaterial({
-      color: 0x04151d, transparent: true, opacity: .34, depthWrite: false,
-      blending: T.AdditiveBlending }));
-    orb.add(core);
-    const glowCanvas = document.createElement("canvas"); glowCanvas.width = glowCanvas.height = 128;
-    const glowCtx = glowCanvas.getContext("2d");
-    const glowGradient = glowCtx.createRadialGradient(64, 64, 2, 64, 64, 64);
-    glowGradient.addColorStop(0, "rgba(120,240,255,.72)");
-    glowGradient.addColorStop(.28, "rgba(65,210,255,.28)");
-    glowGradient.addColorStop(1, "rgba(65,210,255,0)");
-    glowCtx.fillStyle = glowGradient; glowCtx.fillRect(0, 0, 128, 128);
-    const glow = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(glowCanvas),
-      transparent: true, opacity: .42, depthWrite: false, blending: T.AdditiveBlending }));
-    glow.scale.set(2.45, 2.45, 1); orb.add(glow);
-
-    let lastW = 0, lastH = 0, colorTick = 0;
-    function updateColors() {
-      const root = getComputedStyle(document.body);
-      const cyan = cssRgb(root.getPropertyValue("--accent2"));
-      const warm = cssRgb(root.getPropertyValue("--accent"));
-      for (let i = 0; i < count; i++) {
-        const rgb = i % 7 === 0 ? warm : cyan, j = i * 3;
-        colors[j] = rgb[0] / 255; colors[j + 1] = rgb[1] / 255; colors[j + 2] = rgb[2] / 255;
-      }
-      geometry.attributes.color.needsUpdate = true;
-      material.color.setRGB(1, 1, 1);
-      core.material.color.setRGB(cyan[0] / 900, cyan[1] / 900, cyan[2] / 900);
-      glow.material.color.setRGB(cyan[0] / 255, cyan[1] / 255, cyan[2] / 255);
-    }
-    function frame(ms) {
-      if (!document.body.contains(viz)) return;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width !== lastW || rect.height !== lastH) {
-        renderer.setSize(Math.max(1, rect.width), Math.max(1, rect.height), false);
-        camera.aspect = Math.max(1, rect.width) / Math.max(1, rect.height);
-        camera.updateProjectionMatrix(); lastW = rect.width; lastH = rect.height;
-      }
-      if (++colorTick % 30 === 0) updateColors();
-      const busy = viz.classList.contains("busy");
-      const speaking = viz.classList.contains("speaking");
-      const listening = viz.classList.contains("listening");
-      const intensity = busy ? .18 : speaking ? .12 : listening ? .085 : .045;
-      const speed = busy ? 1.8 : speaking ? 1.25 : listening ? .95 : .52;
-      const t = ms * .001 * speed;
-      for (let i = 0; i < count; i++) {
-        const j = i * 3, wave = Math.sin(t * speeds[i] + phases[i]) * intensity;
-        const swirl = Math.cos(t * .7 + phases[i] * 1.7) * intensity * .34;
-        positions[j] = base[j] * (1 + wave) + swirl * base[j + 2];
-        positions[j + 1] = base[j + 1] * (1 + wave) + Math.sin(t * .8 + phases[i]) * intensity * .18;
-        positions[j + 2] = base[j + 2] * (1 + wave) - swirl * base[j];
-      }
-      positionAttr.needsUpdate = true;
-      orb.rotation.y = t * .22;
-      orb.rotation.x = Math.sin(t * .32) * (busy ? .16 : .08);
-      orb.rotation.z = Math.cos(t * .24) * (busy ? .07 : .035);
-      innerPoints.rotation.y = -t * .34;
-      innerPoints.rotation.x = t * .11;
-      material.size = busy ? .072 : speaking ? .064 : .056;
-      material.opacity = busy ? .98 : .88;
-      innerMaterial.opacity = busy ? .56 : .27;
-      core.scale.setScalar(1 + Math.sin(t * 2.1) * (busy ? .08 : .035));
-      glow.scale.setScalar(busy ? 2.85 : speaking ? 2.65 : 2.45);
-      renderer.render(scene, camera);
-      requestAnimationFrame(frame);
-    }
-    updateColors();
-    requestAnimationFrame(frame);
-  } catch (e) {
-    canvas._orbReady = false;
-    initCanvasOrb(viz);
-  }
-}
-function initParticleOrb(viz) {
-  if (window.THREE) initThreeOrb(viz);
-  else initCanvasOrb(viz);
-}
+/* ─────────────────────────── thinking orb ────────────────────────────────
+   The dotted thought-orb is drawn by orb.js on top of the vendored
+   thinking-orbs engine; the HUD only annotates .viz with busy / speaking /
+   listening and the orb controller picks the matching animation. */
 function initParticleOrbs() {
-  document.querySelectorAll(".viz").forEach(initParticleOrb);
+  if (window.ThursdayOrbs) window.ThursdayOrbs.refresh();
 }
 
 /* ─────────────── Windows-voice speech fallback (backend down) ───────────────
@@ -417,7 +200,7 @@ function handleEvent(ev) {
       addStep(ev.n, ev.total);
       break;
     case "shot":
-      setShot(ev.b64);
+      refreshShot();
       break;
     case "status":
       setChip(ev.text || "", ev.color);
@@ -549,6 +332,16 @@ function setShot(b64) {
   const feed = $("feedImg");
   if (feed) feed.src = $("shotImg").src;
 }
+let _shotBusy = false;
+async function refreshShot() {
+  if (_shotBusy) return;
+  _shotBusy = true;
+  try {
+    const d = await jget(API + "/api/frame");
+    setShot(d.b64);
+  } catch (_) { /* backend hiccup — the next shot event retries */ }
+  finally { _shotBusy = false; }
+}
 
 /* ─────────────────────────── stage: animation | video ─────────────────────── */
 function setStage(mode) {
@@ -610,7 +403,7 @@ function previewIntent() {
 }
 
 /* ─────────────────────────── settings screen ─────────────────────────── */
-function openSettings() { $("settings").classList.remove("hidden"); fillSettings(); loadVoices(); loadLibraryMeta(); }
+function openSettings() { $("settings").classList.remove("hidden"); fillSettings(); loadVoices(); loadMics(); loadLibraryMeta(); }
 function closeSettings() { $("settings").classList.add("hidden"); }
 function openEmailModal() {
   $("emailModal").classList.remove("hidden");
@@ -625,7 +418,7 @@ function updateListenButton(on) {
   const b = $("btnListen");
   if (!b) return;
   b.classList.toggle("on", !!on); b.classList.toggle("off", !on);
-  b.textContent = on ? "🎙 LISTEN" : "🎙 OFF";
+  b.textContent = on ? "Listening" : "Muted";
   b.title = on ? "Turn off always-on voice listening" : "Turn on always-on voice listening";
   b.setAttribute("aria-pressed", on ? "true" : "false");
 }
@@ -656,6 +449,7 @@ function fillSettings() {
   updateListenButton(!!s.autolisten);
   fillVoiceModels();
   $("s_voice_model").value = s.voice_model || "local:windows";
+  if ($("s_mic_device")) $("s_mic_device").value = String(s.mic_device ?? "");
   $("s_tts_engine").value = s.tts_engine || "auto";
   $("s_tts_voice").value = s.tts_voice || "onyx";
   $("s_tts_voice_local").value = s.tts_voice_local || "";
@@ -677,6 +471,10 @@ function fillSettings() {
   $("s_local_base_url").value = s.local_base_url || "http://127.0.0.1:11434/v1";
   $("s_local_model").value = s.local_model || "";
   $("s_local_api_key").value = s.local_api_key || "local";
+  $("u_name").value = s.user_name || "";
+  $("u_email").value = s.user_email || "";
+  $("u_phone").value = s.user_phone || "";
+  $("u_formspree").value = s.formspree_id || "";
   const emailOk = s.user_email && s.formspree_id;
   $("emailState").textContent = emailOk
     ? `configured — ${s.user_email}` : "not configured yet (Thursday will ask the first time)";
@@ -693,6 +491,7 @@ function collectSettings() {
     cursor_ai: $("s_cursor_ai").checked,
     autolisten: $("s_autolisten").checked,
     voice_model: $("s_voice_model").value || "local:windows",
+    mic_device: $("s_mic_device").value,
     tts: $("s_tts").checked,
     tts_engine: $("s_tts_engine").value,
     tts_voice: $("s_tts_voice").value,
@@ -831,6 +630,23 @@ async function loadVoices() {
   } catch (e) { /* offline */ }
 }
 
+let _micsLoaded = false;
+async function loadMics() {
+  if (_micsLoaded) return;
+  try {
+    const d = await jget(API + "/api/mics");
+    const sel = $("s_mic_device");
+    if (!sel) return;
+    sel.innerHTML = "";
+    const def = el("option", null, "System default"); def.value = ""; sel.appendChild(def);
+    (d.mics || []).forEach(m => {
+      const o = el("option", null, m.name); o.value = String(m.id); sel.appendChild(o);
+    });
+    sel.value = String(S.settings.mic_device ?? "");
+    _micsLoaded = true;
+  } catch (e) { /* offline */ }
+}
+
 /* ─────────────────────────── library ─────────────────────────── */
 let S_libMeta = "";
 async function loadLibraryMeta() {
@@ -948,10 +764,11 @@ function bind() {
       else if (nav === "library") showView("library");
       else if (nav === "settings") { openSettings(); }
     });
-  $("btnNew").onclick = () => {
+  $("btnNew").onclick = async () => {
     $("msgs").innerHTML = "";
     $("greet").classList.remove("compact");
     showView("chat");
+    if (S.backend) { try { await jpost(API + "/api/history/clear"); } catch (e) {} }
   };
 
   // stage + theme quick controls
@@ -1022,7 +839,7 @@ function bind() {
       fillVoiceModels();
       renderProvStrip($("provStrip")); renderProvStrip($("provStrip2"));
       $("k_key").value = "";
-      toast(prov + " key saved — stored in settings.json and .env", "ok");
+      toast(prov + " key saved — stored encrypted in settings.json", "ok");
       chimeOk();
     } catch (e) { toast("backend offline", "err"); }
   };

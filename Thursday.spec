@@ -50,5 +50,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Users/eric/OneDrive/Desktop/THURSDAY/Thursday_icon.ico'],
+    icon=['Thursday_icon.ico'],
 )

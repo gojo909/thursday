@@ -1,10 +1,11 @@
-requests
-pyautogui
-Pillow
-numpy
-sounddevice
-pywebview
-pyttsx3
-SpeechRecognition
-pocketsphinx
-python-dotenv
+# Runtime dependencies, pinned to the versions this build is tested with.
+requests==2.34.2
+PyAutoGUI==0.9.54
+Pillow==13.0.0
+numpy==2.5.5
+sounddevice==0.5.6
+pywebview==6.2.1
+pyttsx3==2.99
+SpeechRecognition==3.18.0
+pocketsphinx==5.1.1
+python-dotenv==1.2.4

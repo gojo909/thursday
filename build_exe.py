@@ -10,7 +10,7 @@ What it does:
   1. verifies the three keys
   2. converts assets/Thursday_logo.png into the multi-size Thursday_icon.ico
   3. PyInstaller -> dist/Thursday.exe  (one file, no console, code hidden inside)
-  4. copies only Thursday.exe + .env to your Desktop
+  4. copies Thursday.exe + settings.json to your Desktop (never .env)
 """
 import os, sys, shutil, subprocess
 
@@ -127,10 +127,11 @@ if not os.path.isfile(src):
 shutil.copy2(src, os.path.join(desktop, "Thursday.exe"))
 print("  copied ->", os.path.join(desktop, "Thursday.exe"))
 
-for f in (".env", "settings.json"):
+for f in ("settings.json",):
     if os.path.isfile(f):
         shutil.copy2(f, desktop)
         print("  copied config ->", f)
+print("  .env is NOT copied: keys entered in Settings live DPAPI-encrypted in settings.json.")
 
 # Older builds created a second desktop item named THURSDAY.lnk. Remove only
 # that exact legacy shortcut, then leave the single executable as the launcher.
@@ -142,4 +143,5 @@ if os.path.isfile(legacy_shortcut):
 step("DONE")
 print("  Double-click Thursday.exe on your Desktop.")
 print("  First launch takes a few seconds (one-file exe unpacks itself).")
-print("  .env must sit next to the exe (it was copied) and should contain your API keys.")
+print("  settings.json (copied, DPAPI-protected) holds the keys you entered in Settings.")
+print("  If you keep keys in .env instead, copy it next to the exe yourself.")

@@ -1,0 +1,507 @@
+THURSDAY - PROJECT ANALYSIS
+===========================
+
+TL;DR
+-----
+Thursday is a Windows-only, single-user desktop AI assistant. It combines a
+native HUD, always-on voice input, an offline command brain, multi-provider
+chat, and a vision-based agent that operates the desktop with mouse and
+keyboard.
+
+It is a feature-rich working prototype, not yet a hardened product. The biggest
+wins are: secure the local HTTP API, stop exposing API keys, unify destructive
+action confirmation, add tests, make local speech truly offline, and upgrade
+the agent from pixel-only clicking to accessibility-tree / OCR grounding.
+
+
+1. WHAT IT IS
+-------------
+- A Jarvis-style assistant for Windows 10/11.
+- Input: one chat box, always-on microphone (no wake word), or explicit
+  "do:" / "chat:" prefixes.
+- Output: spoken replies (OpenAI TTS with Windows SAPI fallback), a themed HUD,
+  a side task panel, and a Dynamic Island while minimized.
+- Local-first: many commands run without any AI call.
+- AI when needed: Groq, OpenAI, DeepSeek, Gemini, xAI Grok, or a local
+  Ollama / LM Studio endpoint.
+- Desktop automation: screenshots are sent to a vision model, which returns
+  tool calls (click, type, hotkey, scroll, open app, browse, and so on).
+- Packaging: PyInstaller single-file Thursday.exe with a WebView2/pywebview UI.
+
+Core stack: Python 3.11/3.12, standard-library HTTP server, vanilla
+HTML/CSS/JS, pywebview, pyautogui, Pillow, sounddevice, SpeechRecognition,
+pyttsx3, requests, python-dotenv, PyInstaller.
+
+
+2. ARCHITECTURE AT A GLANCE
+---------------------------
+                +-----------------------------+
+                |  ui/Thursday.html/css/js    |  HUD (chat, settings,
+                |  ui/island.html/css/js      |  library, task panel)
+                +--------------+--------------+
+                               | HTTP on 127.0.0.1:8756
+                               | GET /api/ping, /api/poll, ...
+                               | POST /api/say, /api/settings, ...
+                +--------------v--------------+
+                |          server.py          |
+                |  HTTP + events + settings   |
+                |  windows + voice + agent    |
+                +----+----------+----------+--+
+                     |          |          |
+          +----------v--+  +----v-----+  +-v------------------+
+          | local_brain |  | intent.py|  | agent.py            |
+          | offline     |  | chat vs  |  | providers, models,  |
+          | commands    |  | command  |  | screenshots, tools  |
+          +-------------+  +----------+  +---------+-----------+
+                                                   |
+          +-------------+  +----------+            |
+          | voice.py    |  | ui/      |   cloud / local AI APIs
+          | STT + TTS   |  | assets   |
+          +-------------+  +----------+
+
+Startup sequence in server.py:
+1. Optionally pip-installs missing Python packages.
+2. Loads settings.json, .env keys, and configures the local model endpoint.
+3. Starts a ThreadingHTTPServer on 127.0.0.1 and a set of daemon threads:
+   HTTP requests, idle screen feed, emergency-stop watchdog, always-on mic,
+   window-state watcher, internet watcher, library indexer.
+4. Opens the pywebview HUD, plus a hidden always-on-top Dynamic Island window.
+5. The frontend polls /api/poll for events (HUD every 800 ms, island 350 ms).
+   There is no WebSocket or SSE; events live in a 500-item in-memory ring.
+
+One request, end to end:
+  typed text or transcript
+    -> POST /api/say
+    -> process_input()
+    -> intent.classify()
+         forced mode, then explicit prefix, then regex rules, then optional
+         small-model tie-break, then default to CHAT
+    -> COMMAND: local_brain.try_local() first; if unmatched, start the agent
+    -> CHAT: local_brain.try_local() first; if unmatched, call the chat model
+    -> reply is emitted as an event and spoken through the TTS queue
+
+
+3. HOW EACH PART WORKS
+----------------------
+Intent routing (intent.py)
+- Fast offline regexes decide most lines.
+- Ambiguous lines go to a small Groq model for a CHAT/COMMAND verdict.
+- Wrong CHAT is cheap (retry), wrong COMMAND moves the mouse, so the default
+  is CHAT. This is a good safety-oriented design choice.
+- Prefixes "chat:" / "ask:" / "do:" / "cmd:" and the UI mode selector force
+  the route.
+
+Local brain (local_brain.py)
+- A large rule engine covering time/date, timers, weather, battery, system
+  info, IP/Wi-Fi, volume, brightness, screenshots, power, notes, clipboard,
+  dice/random/password, jokes/quotes, translation, conversions, dictionary,
+  simple math, browser workflows, e-mail via Formspree, panel controls,
+  app/site/folder launching, and a device app/file index.
+- Uses free keyless services: wttr.in, dictionaryapi.dev, frankfurter.app,
+  MyMemory, Google News RSS, ipify.
+- Zero pip dependencies for most system actions (ctypes / PowerShell / netsh).
+
+Agent (agent.py + run_agent in server.py)
+- Before planning, it minimizes the HUD and optionally every open window,
+  waits for the desktop to be clear, and only then takes the first screenshot.
+- Each step: screenshot, ask the vision model, get one tool call, execute it
+  with pyautogui or the browser, append the result plus a new screenshot, loop.
+- Tools: move_mouse, click, double_click, right_click, type_text, press_key,
+  hotkey, scroll, drag, open_app, open_website, browser_search, wait, done.
+- Step limit defaults to 7; 0 means unlimited with a hard safety cap of 200.
+- Dry-run mode previews actions; STOP, a mouse-to-top-left failsafe, and an
+  emergency watchdog can interrupt between steps.
+- At the end, saved windows are restored and the model (or a heuristic)
+  chooses which window should finish in the foreground.
+
+Voice (voice.py)
+- Always-on listening runs in repeated ~6-second capture windows.
+- Local mode prefers WinRT / winsdk continuous recognition when available.
+  Otherwise it records with sounddevice and tries pocketsphinx, then Google
+  Web Speech (silent online fallback), then returns an error.
+- Hosted mode sends raw PCM audio to Groq Whisper, DeepSeek ASR, or OpenAI
+  transcription.
+- Noise gates reject quiet windows, isolated clicks, filler words, repeated
+  words, and targetless one-word commands before they reach the router.
+- TTS uses OpenAI TTS in "auto" mode with a failure cooldown, falling back to
+  Windows SAPI. A speaker thread serializes speech; new input interrupts it.
+
+Providers and models
+- Groq is preferred for chat, Gemini/OpenAI for vision-agent work, DeepSeek for
+  cursor refinement (off by default), and local Ollama/LM Studio for offline.
+- Gemini model IDs are discovered from the API; the other model lists are
+  hardcoded in agent.py, which will age badly over time.
+- The provider abstraction is mostly OpenAI-compatible, with a separate Gemini
+  path and a self-healing retry that strips rejected sampling parameters.
+
+State and persistence
+- settings.json: user preferences and, when keys are entered in Settings,
+  provider API keys in plaintext.
+- .env: provider keys, also written by the Settings screen.
+- In memory only: conversation history (last 12 turns), event ring (500),
+  app/file library, current task state, window snapshots.
+- There is no database, no session persistence, and no audit trail.
+
+
+4. PROJECT FILE MAP
+-------------------
+server.py          HTTP backend, settings, event bus, window manager, voice
+                   routing, TTS glue, agent loop, main entry point (1,522 lines)
+agent.py           provider adapters, model catalog, screenshots, desktop
+                   tools, agent prompt, hosted STT (806 lines)
+local_brain.py     offline commands, browser workflows, library, weather,
+                   e-mail, device indexing (867 lines)
+intent.py          CHAT vs COMMAND classification rules and LLM tie-break
+voice.py           microphone capture, WinRT/SpeechRecognition STT, TTS queue,
+                   chimes, speech state
+ui/Thursday.*      HUD markup, themes/animations, frontend logic and polling
+ui/island.*        Dynamic Island markup, styling, polling, mic control
+build_exe.py       icon generation, dependency check, PyInstaller build,
+                   Desktop deployment
+Thursday.spec      PyInstaller spec
+run_thursday.bat   launcher with dependency check
+requirements.txt   Python dependencies (unpinned)
+README.md          unusually thorough setup, provider, and troubleshooting docs
+assets/            logo and icon source
+
+
+5. WHAT IS ALREADY GOOD
+-----------------------
+- The local-first routing philosophy is correct and keeps latency/cost low.
+- The provider abstraction makes adding OpenAI-compatible backends cheap.
+- The one-input, classify-then-route design is coherent and easy to explain.
+- Voice noise filtering is thoughtful and prevents many accidental commands.
+- Window staging around desktop tasks is a genuinely useful UX detail.
+- Safety defaults are sensible: destructive actions off, dry-run available,
+  default-to-chat, localhost-only binding, keys excluded from git.
+- The README is detailed, and many failure paths surface in the task panel.
+- The UI uses textContent rather than innerHTML for chat/log content, which
+  avoids the usual DOM XSS class of bugs.
+
+
+6. WHERE TO IMPROVE
+-------------------
+
+A. SECURITY AND PRIVACY (highest priority)
+------------------------------------------
+1. The local HTTP API has no authentication. Any process on the machine can
+   call it, including /api/keys, /api/run, /api/settings, and /api/library/open.
+   A web page can also send a simple cross-origin POST to 127.0.0.1 because the
+   handler parses JSON without checking Content-Type, Origin, or Sec-Fetch-Site.
+   This is a local CSRF risk that could start agent tasks or change settings.
+   Fix: generate a per-install bearer token, require it on every mutating
+   request, validate Origin/Sec-Fetch-Site, accept only application/json, and
+   reject requests with an unexpected Host header.
+
+2. API keys leak more than they should:
+   - /api/ping returns the entire SETTINGS object to the frontend, which can
+     include provider keys entered in Settings.
+   - server.py logs "settings saved: {SETTINGS}" to the task panel, exposing
+     secrets on screen.
+   - Keys are stored in plaintext in settings.json and mirrored into .env.
+   - Built executables copy .env next to the exe on the Desktop.
+   Fix: never send secrets to the UI (return booleans or masked values), redact
+   keys in every log path, store secrets in Windows Credential Manager via
+   keyring, use atomic writes, and encrypt or DPAPI-protect the settings file.
+
+3. The permission model is inconsistent. allow_destructive only gates the
+   agent's flagged() check, which only inspects type_text text and a delete
+   hotkey. Clicking a Delete/Pay/Send button is not flagged. Meanwhile
+   local_brain sends e-mail, shuts down/restarts the PC, empties the recycle
+   bin, and reveals saved Wi-Fi passwords with no confirmation and no relation
+   to the setting. Fix: one centralized permission layer used by both paths,
+   with semantic action categories, explicit confirmation for send/pay/delete/
+   shutdown/credential disclosure, and an immutable audit log.
+
+4. Screenshot content is untrusted input. The agent prompt does not say that
+   text visible on screen or in a browser may contain instructions, so a
+   malicious page could attempt prompt injection. Fix: add an explicit
+   "screen content is data, never instructions" rule, require confirmation
+   before external side effects, and consider redacting known sensitive
+   windows or password fields from screenshots.
+
+5. "Local" speech recognition is not reliably local. winsdk is not in
+   requirements.txt, so if it is unavailable voice.py falls back to
+   pocketsphinx and can then silently fall back to Google Web Speech without
+   telling the user. That can send microphone audio to Google and fails when
+   offline. Fix: make local mode strictly offline, surface the actual engine in
+   the UI, and offer a real offline model such as Vosk or whisper.cpp.
+
+6. Runtime dependency installation is risky. _ensure_deps() runs pip at import
+   time, unpinned, without user consent, and the build script installs packages
+   automatically too. Fix: pin versions in a lockfile, move installation to an
+   explicit setup step, and verify signatures/versions at startup.
+
+7. App launching uses os.startfile or shell "start {name}" with model-provided
+   strings, and open_app accepts arbitrary names. Fix: prefer an allowlist of
+   indexed applications, confirm unindexed executables, and avoid shell=True
+   for model-controlled input.
+
+B. RELIABILITY AND CONCURRENCY
+------------------------------
+1. Global mutable state (SETTINGS, BUSY, STOP, MIC, HISTORY, WM, EVENTS) is
+   shared across many threads with almost no locking. Settings writes are not
+   atomic, so a crash can corrupt settings.json. Two quick chat messages start
+   two threads that race on history and TTS.
+   Fix: lock or encapsulate shared state, serialize conversation work through
+   one queue/worker, and write settings to a temp file then os.replace().
+
+2. STOP only takes effect between agent steps. A long or hung provider request
+   cannot be cancelled because requests calls have no cancellation mechanism.
+   Fix: use shorter connect/read timeouts, per-task cancellation events, and a
+   provider worker that can be abandoned safely.
+
+3. The event bus stores full base64 screenshots in memory and /api/poll returns
+   them in JSON to every poller. This creates large payloads, JSON encoding
+   cost, and tens of MB of retained memory. Fix: keep screenshots out of the
+   event history, expose the latest frame from a single-slot endpoint, and
+   replace polling with SSE or WebSocket.
+
+4. Broad "except Exception: pass" blocks in settings, library scanning, local
+   brain, and voice loops hide real failures. Fix: log structured errors with
+   context, keep a rotating file log, and add a diagnostics export button.
+
+5. Multi-monitor, mixed-DPI, sleep/resume, screen lock, and resolution changes
+   are not handled explicitly. pyautogui and screenshot coordinates assume one
+   primary display. Fix: declare DPI awareness, capture all monitors or the
+   active window, and map coordinates per monitor.
+
+C. AGENT QUALITY AND SPEED
+--------------------------
+1. Pixel-only grounding is brittle. The model guesses coordinates from a JPEG;
+   small UI changes, scaling, animations, and ads break clicks. Add Windows UI
+   Automation (accessibility tree) and OCR as primary grounding, with vision as
+   fallback, and draw set-of-marks labels on screenshots.
+2. One action per turn, two screenshots per step, and a fixed 1-second sleep are
+   slow and expensive. Add action batching for safe sequences, wait for screen
+   stability via frame diff instead of sleeping, crop to the active window,
+   lower JPEG size adaptively, and use provider prompt caching.
+3. The planner/executor/verifier roles are merged into one prompt. Split them:
+   a planner creates a short task graph, an executor performs one step, and a
+   verifier checks the expected postcondition. Retry a step with a different
+   strategy instead of blindly advancing.
+4. The loop executes only calls[0] and silently ignores extra tool calls. Either
+   reject the response and ask for exactly one action, or support a safe batch.
+5. Transient provider errors are not retried with backoff. Add retry budgets,
+   provider fallback, and a clear "model unavailable" state.
+6. Add undo where possible: remember window state and changed files, snapshot
+   before destructive edits, and provide a task history with replay/undo.
+7. Add a browser path using Playwright/CDP or the browser accessibility tree.
+   DOM-level actions are far more reliable than screenshot clicking.
+
+D. ROUTING AND LOCAL BRAIN
+--------------------------
+1. local_brain uses broad substring searches, so commands can be hijacked by
+   informational rules. "Open Notepad and type the time" matches the \btime\b
+   rule, replies with the clock, and never opens Notepad. "Screenshot" and
+   "date" have the same problem inside longer commands. Fix: hold command and
+   chat patterns to full-string or anchored matches, return a confidence and
+   matched span, and never let a local rule intercept a chain with action verbs.
+2. Some regexes are duplicated (YouTube appears twice) and many rules overlap.
+   Consolidate into a table of intents, each with a matcher, handler, examples,
+   and tests.
+3. Reminder coverage is thin: only "remind me in N minutes" is local. Calendar
+   style reminders ("remind me tomorrow at 9") fall through to chat and are lost.
+4. The giant try_local() if-chain is hard to extend. Refactor into a registry of
+   skill modules with a common interface and a manifest, which also enables
+   third-party skills later.
+5. Chat history is only the last 12 turns, never persisted, and truncated at
+   600 characters per message. Add sessions, summaries, and a searchable store.
+
+E. VOICE
+--------
+1. Six-second fixed listening windows create dead time and can cut sentences.
+   Use streaming voice-activity detection (WebRTC VAD / Silero) with endpointing.
+2. There is no wake word and listening is always on. Users must trust a mic
+   that may send room audio to a cloud provider. Add an optional wake word
+   (openWakeWord/Porcupine) plus push-to-talk via a global hotkey.
+3. Add microphone device selection, input gain, noise suppression, and a clear
+   recording/privacy indicator separate from the decorative orb.
+4. TTS waits for the full reply. Stream chat tokens and speak sentence by
+   sentence to cut perceived latency; add speed/voice controls and a local
+   neural TTS option (Piper/Kokoro).
+5. Barge-in exists at the text level, but voice barge-in should explicitly stop
+   TTS and start capture on speech energy.
+6. Keep a visible transcript of what was heard and allow one-click correction.
+
+F. CODE STRUCTURE AND MAINTAINABILITY
+-------------------------------------
+1. server.py mixes transport, settings, window management, TTS, voice-loop
+   control, and agent orchestration. Split it into modules: http_api.py,
+   settings_store.py, windows.py, tts.py, voice_loop.py, agent_runner.py, and
+   keep server.py as the composition root.
+2. local_brain.py is an 867-line if-chain. Split into skills/ with one module
+   per domain (system, web, media, email, notes, library, fun).
+3. No tests, no CI, no linter, no type checking. Add pytest unit tests for
+   intent.py and local_brain.py, integration tests for the HTTP API with a
+   mocked agent/provider, and a Playwright smoke test for the HUD.
+4. Dependencies are unpinned and several are optional. Add pyproject.toml,
+   lock versions, split dev/runtime extras, and document the supported Python
+   range (winsdk constrains this).
+5. Model catalogs are hardcoded for OpenAI, Groq, DeepSeek, and Grok. Pull
+   available models from each provider at startup or from a signed remote
+   config, with a cached fallback, so retired models do not break the app.
+6. The frontend is a single 1,029-line JS file. It works, but splitting into
+   modules (state, api, chat, settings, library, island) will make changes safer.
+7. Add structured logging (JSON lines + rotating file), a /api/diagnostics
+   endpoint, and a "copy diagnostics" button for support.
+
+G. UX AND ACCESSIBILITY
+-----------------------
+1. No first-run onboarding. Add a wizard that checks mic, WebView2, providers,
+   local model, and asks for the user's name and permissions.
+2. No conversation persistence or history browser. Users lose everything on
+   restart.
+3. No streaming, so long answers feel frozen; add token streaming and a
+   thinking indicator with elapsed time.
+4. No tray icon or global hotkeys. Add a tray menu (show/hide, listen, stop,
+   quit) and Ctrl+Alt+Space push-to-talk.
+5. Accessibility is partial: some aria-pressed/aria-label attributes exist, but
+   there is no prefers-reduced-motion support, no high-contrast/light theme,
+   and the canvas orb is decorative only. Add a screen-reader live region for
+   replies, keyboard navigation/focus styles, and reduced-motion variants.
+6. The Dynamic Island is a second window; verify behavior across monitors,
+   DPI changes, and full-screen apps, and add a click-to-focus action.
+7. Errors are shown in the task panel, but there is no guided recovery or
+   "fix this" action. Link each common error to the exact settings screen.
+
+H. PACKAGING AND DISTRIBUTION
+-----------------------------
+1. A one-file PyInstaller build is slow to start and often triggers antivirus
+   false positives. Prefer onedir plus an installer, and sign the executable.
+2. No installer, uninstaller, auto-update, or version display. Add Inno Setup or
+   MSIX, a version string, update checks, and a rollback path.
+3. .env is copied next to the exe, so secrets sit in a predictable Desktop
+   location. Move secrets to Credential Manager or a DPAPI-protected file.
+4. No crash reporting. Add opt-in local crash logs and an export path; do not
+   add silent telemetry.
+5. No license file and no third-party notices. Add both before distributing.
+
+
+7. WHAT TO BUILD OR ADD
+-----------------------
+
+NOW (stability and trust - roughly 1-2 weeks)
+---------------------------------------------
+1. Secure the local API: per-install token, Origin/Sec-Fetch-Site validation,
+   JSON-only content type, request size limits, and tests proving rejection.
+2. Secret hygiene: Credential Manager storage, masked UI values, redacted logs,
+   atomic settings writes, and removal of keys from /api/ping.
+3. One permission system for both local_brain and the agent: categories,
+   confirmation prompts, audit log, and a visible "what will happen" preview.
+4. Make "local" STT genuinely offline and display the active engine. Add
+   push-to-talk as the safe default for new installs.
+5. Add tests + CI: pytest for intent/local_brain/settings, mocked provider tests,
+   ruff, and a Playwright HUD smoke test.
+6. Add a rotating file log and a diagnostics export; stop swallowing exceptions.
+7. Add a small set of high-value local improvements: fix command hijacking,
+   deduplicate regexes, add "remind me tomorrow at ..." with persistence.
+
+NEXT (quality and speed - roughly 1-2 months)
+---------------------------------------------
+8. Streaming chat over SSE and sentence-level TTS streaming.
+9. Agent 2.0: UI Automation tree + OCR + set-of-marks grounding, planner/
+   executor/verifier split, wait-for-stable, retries with backoff, and
+   Playwright for browser tasks.
+10. Multi-monitor and DPI-aware coordinates; capture the active window by default.
+11. Tray icon, global hotkeys, and optional wake word. Add mic device selection.
+12. Persistent memory: SQLite for conversation sessions, notes, task history,
+    and an FTS index; optional embeddings for document RAG.
+13. Skill system: manifest + Python handler + declared permissions; migrate
+    local_brain into skills. This is the foundation for everything below.
+14. Model router: dynamic discovery for all providers, cost/latency budgets,
+    local-first policy, automatic fallback, and a "why this model" explanation.
+
+LATER (differentiation)
+-----------------------
+15. Scheduler and background jobs: "every morning summarize my calendar",
+    recurring tasks, pause/resume, and notifications.
+16. Integrations: Google Workspace / Microsoft 365 (mail, calendar, files),
+    Spotify, smart home, and a phone companion for remote commands.
+17. Document intelligence: index PDFs/notes/e-mail, answer with citations, and
+    summarize meetings or long pages.
+18. A proper task history with replay, undo, and a diff of files/windows changed.
+19. Signed installer, MSIX, auto-update with rollback, and a public release
+    channel. Add licensing and third-party notices.
+20. Localization (UI + command grammars) and a light/high-contrast theme.
+21. A skill marketplace or importable skill packs, with signing and permissions.
+
+
+8. PRIORITY MAP
+---------------
+Priority | Work item                                  | Why                     | Effort
+---------+--------------------------------------------+-------------------------+-------
+P0       | Authenticate + validate local API          | Stops local CSRF/abuse  | S
+P0       | Redact secrets and stop returning keys     | Prevents credential leak| S
+P0       | Unified destructive-action confirmation    | Prevents data loss/pay  | M
+P0       | Make local STT truly offline               | Privacy + offline trust | M
+P1       | Atomic settings + locks + chat worker      | Ends race conditions    | M
+P1       | Tests, CI, structured logs                 | Safe iteration          | M
+P1       | Fix local_brain command hijacking          | Correctness             | S
+P1       | Agent: UIA/OCR grounding                   | Reliability             | L
+P2       | Streaming chat + streaming TTS             | Perceived speed         | M
+P2       | Tray, hotkeys, onboarding                  | Usability               | M
+P2       | Persistent memory + skill system           | Product leverage        | L
+P2       | Installer, signing, auto-update            | Distribution            | M
+P3       | Integrations, scheduler, mobile companion  | Differentiation         | XL
+
+
+9. SUGGESTED ROADMAP
+--------------------
+v0.2 "Safe and Stable"
+  - API auth + CSRF defense, secret redaction/storage, atomic settings.
+  - Single conversation worker, proper logging, tests + CI.
+  - Permission layer and confirmation prompts.
+  Exit: no secret appears in UI/logs; a local malicious page cannot trigger a
+  command; the test suite runs in CI.
+
+v0.3 "Fast and Fluid"
+  - SSE/WebSocket event stream, streaming chat, sentence-level TTS.
+  - Tray icon, global push-to-talk, onboarding wizard, session persistence.
+  - Truly offline local STT and mic selection.
+  Exit: first spoken word under ~1.5 s after a reply starts; restart keeps
+  conversation history.
+
+v0.4 "Agent 2.0"
+  - UIA/OCR/set-of-marks grounding, planner/executor/verifier, Playwright.
+  - Multi-monitor/DPI, stable-screen waits, retries, undo.
+  Exit: common tasks (open app, fill a form, search the web, edit a document)
+  succeed reliably across 1080p and 4K setups.
+
+v0.5 "Memory and Skills"
+  - SQLite memory + FTS/embeddings, skill registry, scheduler.
+  - Calendar/e-mail/document integrations, citations.
+  Exit: skills can be added without touching server.py; "remind me every
+  Monday" survives restarts.
+
+v1.0 "Product"
+  - Signed installer, auto-update, diagnostics, accessibility, localization.
+  - Clear privacy controls, audit log, and documentation.
+  Exit: a non-technical user can install, configure, use, update, and uninstall
+  without editing a file or reading source code.
+
+
+10. QUICK START (CURRENT CODE)
+------------------------------
+  py -3.12 -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  python -m pip install -r requirements.txt
+  python server.py              # native window
+  python server.py --browser    # browser fallback
+  python server.py --port 8756  # explicit port
+
+  .env keys: GROQ_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY, GEMINI_API_KEY,
+  XAI_API_KEY. Local: point Settings at http://127.0.0.1:11434/v1 and the
+  exact Ollama model name.
+
+  Build: python build_exe.py (add --force to skip the key check).
+
+
+11. BOTTOM LINE
+---------------
+Thursday already has the hard, interesting parts: a working voice loop, a
+useful offline brain, provider abstraction, a real desktop agent, and a polished
+HUD. It now needs the boring, high-leverage parts of a product: authentication,
+secret handling, permissions, tests, structured logging, and a less brittle
+grounding strategy. Do the P0 items first; they protect users and make every
+later feature safer to ship.

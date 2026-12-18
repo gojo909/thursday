@@ -20,6 +20,7 @@ THURSDAY is a Windows desktop AI assistant with voice input, chat, local command
 - The main `LISTEN / OFF` button changes the microphone state immediately.
 - The Dynamic Island has its own immediate `MIC ON / MIC OFF` control.
 - Voice recognition can use local Windows recognition or an AI speech-to-text model.
+- Local recognition is strictly offline: it never silently uploads microphone audio to a web recognizer. If the offline engine (pocketsphinx / Windows WinRT) is unavailable, Thursday says so in the task panel instead of falling back to an online service.
 - Available AI speech-to-text models are shown in Settings → Voice when the provider key is available:
   - Groq `whisper-large-v3`
   - Groq `whisper-large-v3-turbo`
@@ -59,18 +60,19 @@ The local brain handles many actions without an AI call, including:
 - During tasks it can minimize Thursday and all other open apps for a clean desktop screenshot.
 - Original window positions and sizes are restored after the task.
 - At task completion, the agent model chooses which restored visible window should finish on top. It can select a reused window such as an already-open Notepad, not only a newly created window.
-- The Dynamic Island appears at the top of the screen when Thursday is minimized. It shows:
-  - `TASK STARTED`
-  - Current task step and progress
-  - Completion and error states
-  - Microphone ON/OFF state and control
-- `Show Dynamic Island when Thursday is minimized` is enabled by default and can be changed in Settings → Windows.
+- The Dynamic Island is a hidden top-centre notch popup. It stays hidden until you hover the top-centre edge of the screen, then unfolds into a small quick-assistant popup. Moving the pointer out of the popup folds it back away.
+  - Clicking inside the popup activates it; close it at any time with Escape or the × button.
+  - The pin button keeps it open after the pointer leaves; `Ctrl+Alt+Space` toggles it globally from any app.
+  - The popup is a quick assistant: ask questions or give desktop commands with the same AI backend, models, tools and conversation memory as the main HUD. Enter sends, Shift+Enter adds a line, and the clear button resets the conversation.
+  - It shows task progress, the microphone on/off control, and the current status.
+- The island floats above ordinary windows only while it is hovered, pinned, or showing a task; a finished task lingers briefly before tucking itself away.
+- `Show Dynamic Island when Thursday is minimized` is enabled by default and can be changed in Settings → Windows. It is the master switch for the hover hotspot; when off, the island only appears for running tasks, pinning, or the global shortcut.
 - The pin button can keep Thursday above other windows; pinning is off by default.
 
 ### Appearance
 
 - Themes: Arc Reactor, Carbon, Iron, Stealth, War Machine, Hologram, and Ember.
-- Animated glowing Thursday core.
+- Dotted thinking orb with nine hand-tuned states (idle, working, listening, speaking, searching…).
 - Optional live screen-feed stage.
 - Responsive hover, focus, active, loading, speaking, listening, and task animations.
 - Boot/loading animation and optional robotic sounds.
@@ -82,18 +84,24 @@ The local brain handles many actions without an AI call, including:
 | `server.py` | HTTP backend, event bus, settings, voice routing, Dynamic Island, windows, and agent lifecycle |
 | `agent.py` | Provider integrations, model lists, screenshots, desktop tools, chat, and hosted speech-to-text |
 | `intent.py` | CHAT vs COMMAND classification |
-| `local_brain.py` | Offline/local commands, browser workflows, library, weather, e-mail, and API search callback |
+| `local_brain.py` | Offline/local commands, browser workflows, library, weather, e-mail, reminders, and API search callback |
 | `voice.py` | Microphone capture, local Windows voice, TTS queue, chimes, and STT integration |
+| `secret_store.py` | DPAPI encryption of API keys, secret masking, atomic JSON writes |
+| `thursday_log.py` | Rotating file log (`%LOCALAPPDATA%\\Thursday\\logs`) |
 | `ui/Thursday.html` | Main HUD markup |
 | `ui/Thursday.css` | Main HUD themes and animations |
 | `ui/Thursday.js` | Main HUD behavior and API client |
+| `ui/orb.js` | Thinking-orb controller: state mapping, theme tint, resize, and motion prefs |
+| `ui/orb-engine.js` | Vendored thinking-orbs 0.3.2 engine (MIT, see `ui/LICENSE-thinking-orbs.txt`) |
 | `ui/island.html` | Dynamic Island markup |
 | `ui/island.css` | Dynamic Island styling and animation |
 | `ui/island.js` | Dynamic Island polling, progress, and microphone control |
-| `settings.json` | Persisted user settings |
-| `.env` | API keys and optional provider configuration |
-| `requirements.txt` | Python dependencies |
-| `run_thursday.bat` | Dependency check and launcher |
+| `settings.json` | Persisted user settings (API keys DPAPI-encrypted) |
+| `.env` | Optional API keys and provider configuration (never written by Settings) |
+| `requirements.txt` | Pinned Python dependencies |
+| `requirements-dev.txt` | Test dependencies (`pytest`) |
+| `tests/` | Offline pytest suite for intent, local brain, secrets, providers, and the HTTP API |
+| `run_thursday.bat` | Dependency check and launcher (uses `.venv` when present) |
 | `build_exe.py` / `Thursday.spec` | PyInstaller build support |
 | `assets/Thursday_logo.png` / `Thursday_icon.ico` | Application artwork and executable icon |
 
@@ -126,14 +134,14 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\.venv\Scripts\Activate.ps1
 ```
 
-The required libraries are:
+The required libraries are pinned in `requirements.txt`:
 
 ```text
 requests pyautogui Pillow numpy sounddevice pywebview pyttsx3
 SpeechRecognition pocketsphinx python-dotenv
 ```
 
-`pocketsphinx` is optional for fully offline recognition. The launcher and `server.py` install missing packages automatically when possible.
+`pocketsphinx` powers fully offline speech recognition. The launcher and `server.py` install missing packages automatically when possible.
 
 ### Quick launcher
 
@@ -168,7 +176,7 @@ Provider roles are:
 | xAI Grok | Optional chat/agent provider |
 | Local | Ollama or LM Studio through an OpenAI-compatible endpoint |
 
-Keys can also be entered in Settings → Models → API keys. Thursday stores entered keys in `settings.json` and updates `.env` for the provider. Treat `settings.json` as sensitive if it contains a key.
+Keys can also be entered in Settings → Models → API keys. Keys entered there are stored **DPAPI-encrypted** in `settings.json` (bound to your Windows user account) and are never returned to the UI or written to logs. `.env` is only read at startup; Settings no longer rewrites it. If you copy `settings.json` to another machine or user account, re-enter the keys there.
 
 ### Connect Thursday to Ollama
 
@@ -199,6 +207,8 @@ The second command should return HTTP 200 and JSON containing your models.
 6. Click **Test local AI**, set **Chat model** to the matching `local:<model-name>` entry, and save.
 7. Send a normal question. For a desktop command, use direct wording such as `open Notepad and type hello` or force Command mode with `do:`.
 
+At startup Thursday queries Ollama's `/api/tags`, so every model installed on the machine appears in the model dropdowns (not only the one configured as the local model). Local chat and agent calls use Ollama's native `/api/chat` endpoint with an 8k context window for agent work and a 4k window for chat.
+
 Model compatibility:
 
 | Ollama model type | Chat | Desktop commands | Screenshot/vision tasks |
@@ -228,6 +238,17 @@ python server.py --port 8756
 
 The backend serves the HUD on `http://127.0.0.1:<port>/`.
 
+## Tests
+
+The offline test suite covers intent routing, local-brain priority, secret handling, provider retry logic, and the HTTP API security checks:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+No network, API key, or desktop interaction is needed.
+
 ## Build `Thursday.exe`
 
 The build script checks for Groq, OpenAI, and DeepSeek keys by default because the packaged configuration is designed for the specialist provider stack.
@@ -247,10 +268,10 @@ The script:
 
 1. Generates the multi-size `Thursday_icon.ico` from `assets/Thursday_logo.png`.
 2. Builds `dist/Thursday.exe` with PyInstaller.
-3. Copies the executable, `.env`, and `settings.json` to the Desktop.
+3. Copies the executable and `settings.json` to the Desktop (never `.env`).
 4. Leaves only one desktop launcher: `Thursday.exe`. Older `THURSDAY.lnk` shortcuts created by previous builds are removed.
 
-Keep `.env` beside the built executable so hosted providers work after deployment.
+Keys entered in Settings travel with `settings.json` (DPAPI-encrypted). If you keep keys in `.env` instead, copy it next to the executable yourself.
 
 ## Important settings
 
@@ -259,6 +280,7 @@ Settings are persisted in `settings.json` and can be changed in the HUD.
 - `autolisten`: microphone listening on/off; enabled by default for new installs.
 - `voice_model`: `local:windows`, `groq:whisper-large-v3(-turbo)`, `deepseek:deepseek-asr`, or `openai:gpt-transcribe`. A valid selection remains saved in `settings.json` even when its provider key is unavailable; the task panel then explains the missing key.
 - `show_island_when_minimized`: Dynamic Island visibility; enabled by default. When a task window finishes on top, the island is shown only if this setting is enabled.
+- `island_pinned`: keep the pull-down island expanded until it is closed (toggled by the pin button or `Ctrl+Alt+Space`).
 - `tts`: speak replies on/off.
 - `tts_engine`: `auto` or `local`.
 - `mode`: `auto`, `chat`, or `command`.
@@ -272,6 +294,7 @@ Settings are persisted in `settings.json` and can be changed in the HUD.
 - `focus_opened_window`: let the task model choose the final foreground window; when off, Thursday remains on top.
 - `theme`: current visual theme.
 - `hud_visual`: `animation` or `video` screen-feed stage.
+- `persist_history`: keep the last conversation turns across restarts (default on).
 
 ## Troubleshooting
 
@@ -280,7 +303,7 @@ Settings are persisted in `settings.json` and can be changed in the HUD.
 1. Confirm Windows has a microphone input selected and permission is enabled.
 2. Confirm `sounddevice`, `numpy`, and `SpeechRecognition` are installed.
 3. For AI transcription, add the matching `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, or `OPENAI_API_KEY`, then select its model in Settings → Voice. DeepSeek ASR is recommended for accuracy; Groq Whisper is recommended for lowest latency.
-4. For local recognition, select `Windows / local recognition`.
+4. For local recognition, select `Windows / local recognition` and install `pocketsphinx` if it is not already present (the pinned `requirements.txt` includes it). Offline mode intentionally never falls back to an online recognizer.
 5. Run `python voice.py` for a basic backend availability check.
 
 ### The native window does not open
@@ -302,3 +325,5 @@ The voice router ignores empty transcripts, filler sounds, common ASR noise phra
 ## Safety
 
 Use `dry` mode while testing. Keep `allow_destructive` off unless required. Do not place real API keys in source files, screenshots, chat messages, or version control. Use the STOP button or move the mouse to the top-left corner to interrupt a running desktop task.
+
+The local HTTP API is bound to `127.0.0.1` and additionally requires a per-run bearer token that is only injected into pages Thursday itself serves. Cross-origin requests, non-JSON POST bodies, foreign `Host` headers, and oversized bodies are rejected. Destructive actions handled by the local brain (shutdown, restart, emptying the recycle bin, revealing Wi-Fi passwords, sending e-mail) ask for confirmation unless `allow_destructive` is enabled.
