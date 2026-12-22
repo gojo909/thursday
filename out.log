@@ -1,0 +1,15 @@
+[Thursday] version 0.2.0
+[Thursday] providers: ['local']
+[Thursday] chat   -> local:granite4.2:8b
+[Thursday] agent  -> local:granite4.2:8b
+[Thursday] cursor -> local:granite4.2:8b (off)
+[Thursday] voice  -> local Windows voice (local voice: system default)
+[Thursday] always-on mic: off (no wake word required)
+[Thursday] stage: animation · theme: arc · boot sound: off
+[Thursday] tasks: clear desktop = ON · restore original sizes = ON · focus opened window = ON
+[Thursday] HUD pinned on top: off (toggle with 📌 PIN)
+[Thursday] steps cap: 7 (0 = unlimited — runs until done, safety cap 200)
+[Thursday] memory: C:\Users\segej\OneDrive\Desktop\PROJECTS\thursday\settings.json
+[Thursday] EMERGENCY STOP: mouse to TOP-LEFT corner, or the STOP button.
+[server] listening on http://127.0.0.1:8756/  (backend is LIVE)
+[server] HUD CONNECTED ✓

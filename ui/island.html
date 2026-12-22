@@ -1,12 +1,64 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Thursday task</title><link rel="stylesheet" href="/island.css"></head>
-<body><div class="island compact" id="island">
-  <div class="pulse-icon" id="pulseIcon"><span class="core-dot"></span></div>
-  <div class="copy"><div class="title" id="islandTitle">TASK RUNNING</div><div class="sub" id="islandSub">Preparing desktop…</div></div>
-  <div class="progress"><span class="progress-icon active" id="stepIcon">⟳</span><span class="progress-icon" id="shotIcon">◉</span><span class="progress-icon" id="doneIcon">✓</span></div>
-  <div class="island-controls">
-    <button id="islandListen" class="island-btn on" type="button" aria-pressed="true">MIC ON</button>
-  </div>
-  <div class="progress-track"><i id="progressBar"></i></div>
-</div><script src="/island.js"></script></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#fbfaf7">
+<title>Thursday assistant</title>
+<link rel="stylesheet" href="/island.css">
+</head>
+<body data-theme="arc">
+<main class="island" id="island">
+  <section class="island-panel" id="islandPanel" aria-label="Thursday assistant">
+    <header class="panel-head">
+      <span class="brand-orb" aria-hidden="true"><i></i></span>
+      <div class="panel-identity">
+        <strong>Thursday</strong>
+        <span id="islandSub">Ready when you are</span>
+      </div>
+      <div class="panel-actions">
+        <button class="icon-button mic-on" id="islandMic" type="button" title="Mute microphone" aria-label="Toggle microphone" aria-pressed="true">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="2.5" width="6" height="10" rx="3"/><path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v3m-3 0h6"/></svg>
+        </button>
+        <button class="icon-button" id="islandClear" type="button" title="Clear conversation" aria-label="Clear conversation">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5.5h12M8 5.5v-2h4v2m-6 0 .7 11h6.6l.7-11M8.5 8v6m3-6v6"/></svg>
+        </button>
+        <button class="icon-button" id="islandPin" type="button" title="Keep assistant open" aria-label="Keep assistant open" aria-pressed="false">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 3 6 0-.8 4 2.3 2.2v1H5.5v-1L8 7 7 3Zm3 7.2v6.3"/></svg>
+        </button>
+        <button class="icon-button close-button" id="islandClose" type="button" title="Close assistant (Esc)" aria-label="Close assistant">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="task-strip" id="islandProgress" hidden>
+      <div class="task-meta"><span>Current task</span><span id="islandStep"></span></div>
+      <div class="task-track"><i id="progressBar"></i></div>
+    </div>
+
+    <div class="conversation" id="islandChat" role="log" aria-live="polite" aria-relevant="additions text">
+      <div class="welcome" id="chatEmpty">
+        <span class="welcome-kicker">A capable pair of hands</span>
+        <h1>What can I help with?</h1>
+        <p>Ask a question or tell Thursday what to do.</p>
+      </div>
+    </div>
+    <div class="thinking" id="thinking" aria-live="polite" hidden>
+      <span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>Thursday is thinking</span>
+    </div>
+
+    <form class="composer" id="islandComposer" autocomplete="off">
+      <label class="sr-only" for="islandInput">Message Thursday</label>
+      <textarea id="islandInput" rows="1" placeholder="Write a message…" enterkeyhint="send" spellcheck="false"></textarea>
+      <button class="send-button" id="islandSend" type="submit" title="Send message" aria-label="Send message">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15V5m-4 4 4-4 4 4"/></svg>
+      </button>
+    </form>
+    <div class="panel-foot"><span>ENTER TO SEND</span><span>ESC TO CLOSE</span></div>
+  </section>
+</main>
+<script src="/island.js" defer></script>
+</body>
+</html>

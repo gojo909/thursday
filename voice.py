@@ -5,8 +5,8 @@ voice.py — THURSDAY local voice stack. NO API keys.
             -> pyttsx3 (Windows SAPI5) -> PowerShell SAPI fallback
   CHIMES  : winsound (built into Windows)
   STT     : 1) Windows WinRT speech recognition (winsdk)  — only if installed (Py <= 3.12)
-            2) sounddevice recording -> SpeechRecognition (Google free web speech,
-               or pocketsphinx offline if installed)
+            2) sounddevice recording -> SpeechRecognition -> pocketsphinx (strictly offline)
+               A hosted AI model (Groq / DeepSeek / OpenAI) can be selected in Settings instead.
 
 All optional imports are done DYNAMICALLY (importlib) so static analyzers
 never complain and a missing package degrades gracefully instead of crashing.
@@ -101,6 +101,26 @@ _TRANSCRIBER = {"fn": None, "model": "local:windows"}
 
 # ---- local Windows voice selection (Settings › Voice; wired up by server.py) ----
 LOCAL_VOICE = {"id": "", "name": ""}
+MIC_CFG = {"device": None}
+
+def set_mic_device(value):
+    """Select the microphone input by device index. Empty = system default."""
+    try:
+        MIC_CFG["device"] = int(value) if str(value).strip() not in ("", "None") else None
+    except (TypeError, ValueError):
+        MIC_CFG["device"] = None
+
+def list_microphones():
+    """Input-capable devices: [{"id": index, "name": ...}]."""
+    sd = _try_import("sounddevice")
+    if sd is None:
+        return []
+    try:
+        return [{"id": i, "name": str(d.get("name", f"Input {i}"))}
+                for i, d in enumerate(sd.query_devices())
+                if int(d.get("max_input_channels", 0)) > 0]
+    except Exception:
+        return []
 
 def set_local_voice(vid="", vname=""):
     """Choose the Windows SAPI voice used by the local engine. Empty = system default."""
@@ -160,6 +180,16 @@ def set_stt_model(model):
 
 def stt_model():
     return _TRANSCRIBER["model"]
+
+def local_engine_ready():
+    """Can 'local' speech recognition actually run offline right now?"""
+    if IS_WIN and _winsdk_ok():
+        return True, "windows"
+    if _try_import("pocketsphinx") is not None and _try_import("speech_recognition") is not None:
+        return True, "pocketsphinx"
+    return False, ("Local recognition needs the offline pocketsphinx engine. Install it "
+                   "(pip install pocketsphinx) or pick a hosted speech-to-text model "
+                   "in Settings → Voice.")
 
 def last_stt_error():
     """Return the last capture/transcription error, if any."""
@@ -393,7 +423,7 @@ def _start_recorder():
     def run():
         try:
             with sd.InputStream(samplerate=16000, channels=1, dtype="int16",
-                                callback=cb):
+                                device=MIC_CFG["device"], callback=cb):
                 while not _L["stop"]:
                     time.sleep(0.08)
         except Exception as e:
@@ -471,16 +501,16 @@ def _transcribe_frames(frames) -> str:
             r.energy_threshold = 200
             r.dynamic_energy_threshold = True
             audio = r.record(audio)
-        # 1) pocketsphinx — fully offline (if installed)
-        try:
-            return r.recognize_sphinx(audio).strip()
-        except Exception:
-            pass
-        # 2) Google free web speech — no key needed
-        try:
-            return r.recognize_google(audio).strip()
-        except Exception:
-            pass
+        # Local mode stays strictly offline: pocketsphinx only.  Never fall
+        # back to Google Web Speech silently - that would upload microphone
+        # audio to a cloud service the user did not choose.
+        if _try_import("pocketsphinx") is None:
+            _L["stt_error"] = ("Local recognition needs the offline pocketsphinx engine. "
+                               "Install it (pip install pocketsphinx) or pick a hosted "
+                               "speech-to-text model in Settings → Voice.")
+            print("[stt] pocketsphinx missing - refusing to fall back to an online recognizer")
+            return ""
+        return r.recognize_sphinx(audio).strip()
     except Exception as e:
         _L["stt_error"] = f"local speech recognition failed: {e}"
         print(f"[stt] {e}")

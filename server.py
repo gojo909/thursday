@@ -19,10 +19,31 @@ STEPS:  settings "steps" caps the agent loop. 0 = as many steps as needed (safet
 EMERGENCY STOP: slam mouse to TOP-LEFT corner, or the STOP button.
 """
 import os, sys, json, time, threading, subprocess, argparse, webbrowser, base64, io, tempfile, re
-import http.server
+import http.server, queue, secrets, html
 from urllib.parse import urlparse, parse_qs
 
 IS_WIN = os.name == "nt"
+APP_VERSION = "0.2.0"
+
+# Progress lines contain symbols (✓, 📌, ·). A cp1252 console would otherwise
+# raise UnicodeEncodeError and kill the app on startup, so make output tolerant.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+if IS_WIN:
+    # Declare DPI awareness BEFORE pyautogui (imported through agent.py) reads
+    # the screen size, otherwise coordinates are wrong on scaled displays.
+    try:
+        import ctypes as _dpi_ctypes
+        try:
+            _dpi_ctypes.windll.shcore.SetProcessDpiAwareness(2)   # per-monitor aware
+        except Exception:
+            _dpi_ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 def _module_ok(name):
     try:
@@ -32,8 +53,8 @@ def _module_ok(name):
 
 def _ensure_deps():
     """Auto pip-install anything missing so a fresh machine never dead-ends.
-    Skipped inside the frozen exe (everything is bundled there)."""
-    if getattr(sys, "frozen", False):
+    Skipped inside the frozen exe, and can be disabled with THURSDAY_NO_AUTO_INSTALL=1."""
+    if getattr(sys, "frozen", False) or os.environ.get("THURSDAY_NO_AUTO_INSTALL"):
         return
     need = {"requests": "requests", "pyautogui": "pyautogui", "PIL": "Pillow",
             "numpy": "numpy", "dotenv": "python-dotenv", "webview": "pywebview",
@@ -43,6 +64,14 @@ def _ensure_deps():
     if not missing:
         return
     print("[Thursday] missing libraries — installing:", ", ".join(missing))
+    req = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    if os.path.isfile(req):
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install",
+                                   "--disable-pip-version-check", "-r", req])
+            return
+        except Exception as e:
+            print(f"[Thursday] pinned install failed ({e}); trying the missing packages only")
     for pkg in missing:
         try:
             subprocess.check_call([sys.executable, "-m", "pip", "install",
@@ -54,6 +83,11 @@ _ensure_deps()
 
 import requests
 from PIL import Image, ImageDraw
+
+import secret_store
+from thursday_log import get_logger, log_path as thursday_log_path
+
+LOG = get_logger("server")
 
 if getattr(sys, "frozen", False):                    # running as Thursday.exe
     HERE    = os.path.dirname(sys.executable)        # keys + settings live next to the exe
@@ -67,7 +101,7 @@ if HERE not in sys.path: sys.path.insert(0, HERE)
 import voice, local_brain, intent
 from agent import (execute, screenshot_b64, flagged, ask_model, chat,
                    load_keys, KEYS, PROVIDERS, ALL_MODELS, LAST_RAW,
-                   aim, pick_default_model, configure_local, W, H,
+                   aim, pick_default_model, configure_local, refresh_local_models, W, H,
                    transcribe_audio, GROQ_STT_MODELS, OPENAI_STT_MODELS,
                    DEEPSEEK_STT_MODELS)
 
@@ -78,6 +112,9 @@ SUPPORTED_STT_MODELS.update(f"openai:{m}" for m in OPENAI_STT_MODELS)
 
 USER = os.environ.get("USERNAME", "sir")
 SETTINGS_PATH = os.path.join(HERE, "settings.json")
+HISTORY_PATH = os.path.join(HERE, "chat_history.json")
+SETTINGS_LOCK = threading.RLock()
+API_TOKEN = secrets.token_urlsafe(32)      # per-run bearer token for the local HTTP API
 DEFAULT_SETTINGS = {
     # Defaults are picked from the models your keys can actually use, so a retired
     # model name can never be baked in. Falls back to fixed names only if nothing matches.
@@ -89,7 +126,9 @@ DEFAULT_SETTINGS = {
     "dry": False, "allow_destructive": False, "tts": True,
     "autolisten": True,
     "voice_model": "local:windows",        # local Windows or supported hosted STT model
+    "mic_device": "",                     # input device index; empty = system default
     "show_island_when_minimized": True,     # Dynamic Island follows a minimized HUD by default
+    "island_pinned": False,                # keep the pull-down island expanded until closed
     "cursor_ai": False,                   # DeepSeek only sees a text description, so it can hurt aim; opt in
     "mode": "auto",                       # auto | chat | command   (the UI selector)
     "tts_engine": "auto",                 # auto = API voice, local fallback | local = Windows voice only
@@ -119,6 +158,7 @@ DEFAULT_SETTINGS = {
     # ── NEW ── windows & startup
     "windows_on_open": True,              # allow / disallow Thursday rearranging windows when it opens
     "scan_on_start": True,                # index all apps + files when Thursday opens
+    "persist_history": True,              # keep the last conversation turns across restarts
 }
 
 THEMES = {"arc", "carbon", "iron", "stealth", "war", "holo", "ember"}
@@ -130,8 +170,9 @@ def load_settings():
     try:
         if os.path.exists(SETTINGS_PATH):
             with open(SETTINGS_PATH, encoding="utf-8") as f:
-                s.update(json.load(f))
-    except Exception: pass
+                s.update(secret_store.unprotect_settings(json.load(f)))
+    except Exception:
+        LOG.exception("could not read %s - using defaults", SETTINGS_PATH)
     changed = False
     if s.get("theme") not in THEMES:
         s["theme"] = DEFAULT_SETTINGS["theme"]
@@ -141,27 +182,32 @@ def load_settings():
         valid_local = (isinstance(s.get(k), str) and s.get(k).startswith("local:")
                        and bool(s.get("local_base_url")))
         if s.get(k) not in ALL_MODELS and not valid_local:
-            print(f"[settings] {k}={s.get(k)!r} is no longer available — using {DEFAULT_SETTINGS[k]!r}")
-            s[k] = DEFAULT_SETTINGS[k]
-            changed = True
+            if s.get(k) != DEFAULT_SETTINGS[k]:
+                print(f"[settings] {k}={s.get(k)!r} is no longer available — using {DEFAULT_SETTINGS[k]!r}")
+                s[k] = DEFAULT_SETTINGS[k]
+                changed = True
     if s.get("voice_model") not in SUPPORTED_STT_MODELS:
         print(f"[settings] voice_model={s.get('voice_model')!r} is no longer supported — using local Windows recognition")
         s["voice_model"] = DEFAULT_SETTINGS["voice_model"]
         changed = True
     if changed:
-        try:
-            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-                json.dump(s, f, indent=2, ensure_ascii=False)
-        except Exception: pass
+        save_settings(s)
     return s
 
+def public_settings(s=None):
+    """Settings safe for the UI / logs: credential fields are masked."""
+    return secret_store.mask_settings(s if s is not None else SETTINGS)
+
 def save_settings(s):
+    """Atomic write; API keys are DPAPI-encrypted on disk."""
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(s, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        with SETTINGS_LOCK:
+            secret_store.atomic_write_json(SETTINGS_PATH,
+                                           secret_store.protect_settings(dict(s)))
         return True
-    except Exception as e: print("[settings]", e)
+    except Exception:
+        LOG.exception("could not save settings")
+        print("[settings] could not save settings.json")
     return False
 
 SETTINGS = load_settings()
@@ -171,6 +217,7 @@ configure_local(SETTINGS.get("local_base_url"), SETTINGS.get("local_model"),
 # keep the local-brain profile (e-mail etc.) and the chosen Windows voice in sync
 local_brain.set_profile(SETTINGS)
 voice.set_local_voice(SETTINGS.get("tts_voice_local", ""))
+voice.set_mic_device(SETTINGS.get("mic_device", ""))
 
 BUSY, STOP, HUD_SEEN = {"flag": False}, {"flag": False}, {"flag": False}
 ONLINE = {"internet": None}
@@ -181,7 +228,39 @@ _SHOT_LOCK = threading.Lock()
 # Stays None in --browser mode (a browser tab can't be minimized for us).
 WIN = {"win": None}
 ISLAND = {"win": None}
-ISLAND_STATE = {"shown": False, "last_minimized": False}
+# Visibility/pinning + layout state for the top-docked Dynamic Island.  All
+# reads and writes of this state go through _ISLAND_LOCK so the animation
+# thread, the window watcher and HTTP layout requests cannot see half-updated
+# geometry.
+_ISLAND_LOCK = threading.RLock()
+_ISLAND_ANIM = {"gen": 0, "wake": threading.Event(), "thread": None, "busy": False}
+ISLAND_STATE = {
+    "shown": False, "last_minimized": False, "layout": "collapsed",
+    "applied": "collapsed", "animating": False, "closing": False,
+    "dismissed": False, "linger_until": 0.0, "was_busy": False,
+    "shown_at": 0.0, "hidden_at": 0.0,
+}
+# The notch is a hover popup. It stays hidden until the pointer touches the
+# top-centre hotspot, then unfolds from a thin sliver (collapsed) into a small
+# assistant popup (expanded). Keep in sync with --window-w / --window-h /
+# --top-pad in ui/island.css.
+ISLAND_SIZES = {"collapsed": (320, 8), "expanded": (380, 360)}
+ISLAND_TRIGGER_W = 320        # top-edge hover hotspot width, logical pixels
+ISLAND_TRIGGER_H = 8          # hotspot height, logical pixels
+ISLAND_ANIM_MS = {"expanded": 220, "collapsed": 170}
+ISLAND_LINGER_S = 1.2         # keep an automatic task popup visible briefly after it ends
+# Logical pixels of window hidden above the screen edge. DWM rounds every
+# window corner; pushing the window up by this much keeps the top rounding
+# off-screen, so the notch reads as flush with the top while its bottom
+# corners stay smoothly rounded. Must match --top-pad in island.css.
+ISLAND_TOP_PAD = 12
+# First paint of the island window, before island.css runs: use the current
+# theme surface so showing/resizing never flashes a mismatched colour.
+# Keep in sync with --surface in ui/island.css.
+ISLAND_THEME_BG = {
+    "arc": "#fbfaf7", "iron": "#faf8f3", "stealth": "#f8f9fa", "war": "#fbf8f3",
+    "carbon": "#232320", "holo": "#202332", "ember": "#2b241b",
+}
 # Task-stage bookkeeping:
 #   saved — windows WE minimised: [(hwnd, was_maximized, (l, t, r, b))]
 #   pre   — hwnds that existed BEFORE the task (so new ones can be recognised)
@@ -237,6 +316,73 @@ def _hud_hwnd():
     except Exception:
         return 0
 
+def _island_hwnd():
+    """Native handle of the Dynamic Island window (0 if unknown)."""
+    w = ISLAND["win"]
+    if w:
+        try:
+            native = getattr(w, "native", None)
+            for attr in ("Handle", "handle", "hwnd"):
+                value = getattr(native, attr, 0) if native else 0
+                if value: return int(value)
+        except Exception: pass
+    try:
+        finder = globals().get("_find_island_window")
+        return int(finder() or 0) if finder else 0
+    except Exception:
+        return 0
+
+def _island_scale(hwnd=0):
+    """Logical -> physical pixel scale for the island's current monitor."""
+    if not IS_WIN:
+        return 1.0
+    try:
+        if hwnd and _get_dpi is not None:
+            dpi = int(_get_dpi(hwnd))
+            if dpi > 0:
+                return dpi / 96.0
+    except Exception:
+        pass
+    try:
+        return (int(_u32.GetDpiForSystem()) or 96) / 96.0
+    except Exception:
+        return 1.0
+
+
+def _island_physical_rect(state="collapsed", hwnd=0):
+    """Window rect (x, y, width, height) for the island, in PHYSICAL pixels.
+
+    This process is per-monitor DPI aware, so Win32 speaks physical pixels
+    while the CSS layout is written in logical pixels. Everything is scaled
+    here, once, using the DPI of the window's monitor whenever it exists.
+    """
+    lw, lh = ISLAND_SIZES.get(state, ISLAND_SIZES["collapsed"])
+    scale = _island_scale(hwnd or (_island_hwnd() if IS_WIN else 0))
+    screen_w = 0
+    if IS_WIN:
+        try:
+            screen_w = int(_u32.GetSystemMetrics(0))
+        except Exception:
+            screen_w = 0
+    w = max(1, int(round(lw * scale)))
+    h = max(1, int(round((lh + ISLAND_TOP_PAD) * scale)))
+    x = max(0, (screen_w - w) // 2) if screen_w else 0
+    y = -int(round(ISLAND_TOP_PAD * scale))
+    return x, y, w, h
+
+
+def _island_logical_rect(state="collapsed"):
+    """Logical-pixel rect for pywebview.create_window (which applies DPI scale)."""
+    lw, lh = ISLAND_SIZES.get(state, ISLAND_SIZES["collapsed"])
+    screen_w = 0
+    if IS_WIN:
+        try:
+            screen_w = int(round(int(_u32.GetSystemMetrics(0)) / _island_scale()))
+        except Exception:
+            screen_w = 0
+    x = max(0, (screen_w - lw) // 2) if screen_w else 0
+    return x, -ISLAND_TOP_PAD, lw, lh + ISLAND_TOP_PAD
+
 if IS_WIN:
     import ctypes
     from ctypes import wintypes
@@ -254,15 +400,17 @@ if IS_WIN:
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     _u32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
 
-    def _find_hud_window():
+    def _find_window_by_title(target):
+        """First visible top-level window whose title matches (case-insensitive)."""
         found = []
+        want = str(target).strip().upper()
         def cb(hwnd, _lp):
             try:
                 n = _u32.GetWindowTextLengthW(hwnd)
                 if n <= 0: return True
                 title = ctypes.create_unicode_buffer(n + 1)
                 _u32.GetWindowTextW(hwnd, title, n + 1)
-                if title.value.strip().upper() == "THURSDAY":
+                if title.value.strip().upper() == want:
                     found.append(hwnd)
                     return False
             except Exception:
@@ -271,13 +419,34 @@ if IS_WIN:
         _u32.EnumWindows(_WNDENUMPROC(cb), 0)
         return found[0] if found else 0
 
+    def _find_hud_window():
+        return _find_window_by_title("THURSDAY")
+
+    def _find_island_window():
+        return _find_window_by_title("THURSDAY TASK")
+
     for _f in ("IsWindowVisible", "IsIconic", "IsZoomed", "IsWindow", "BringWindowToTop",
                "SetForegroundWindow"):
         getattr(_u32, _f).argtypes = [wintypes.HWND]
         getattr(_u32, _f).restype  = wintypes.BOOL
+    _u32.GetForegroundWindow.argtypes = []
+    _u32.GetForegroundWindow.restype  = wintypes.HWND
+    _get_dpi = getattr(_u32, "GetDpiForWindow", None)
+    if _get_dpi is not None:
+        _get_dpi.argtypes = [wintypes.HWND]
+        _get_dpi.restype  = wintypes.UINT
+    _u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _u32.SetWindowPos.restype  = wintypes.BOOL
+    _u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _u32.GetSystemMetrics.restype  = ctypes.c_int
+    _u32.GetDpiForSystem.argtypes = []
+    _u32.GetDpiForSystem.restype  = wintypes.UINT
     _u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     _u32.GetWindowTextLengthW.restype  = ctypes.c_int
     _u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _u32.GetCursorPos.argtypes   = [ctypes.POINTER(wintypes.POINT)]
+    _u32.GetCursorPos.restype    = wintypes.BOOL
     _u32.GetClassNameW.argtypes  = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     _u32.ShowWindow.argtypes     = [wintypes.HWND, ctypes.c_int]
@@ -330,6 +499,39 @@ if IS_WIN:
         except Exception:
             pass
         return (0, 0, 0, 0)
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _RECT),
+                    ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
+
+    _u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _u32.MonitorFromWindow.restype = ctypes.c_void_p
+    _u32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+    _u32.GetMonitorInfoW.restype = wintypes.BOOL
+
+    def _foreground_is_fullscreen():
+        """True when the foreground app covers its whole monitor (game, video, slideshow)."""
+        try:
+            fg = _u32.GetForegroundWindow()
+            if not fg:
+                return False
+            if fg in (_hud_hwnd(), _island_hwnd()):
+                return False
+            left, top, right, bottom = _window_rect(fg)
+            if right - left <= 0 or bottom - top <= 0:
+                return False
+            mon = _u32.MonitorFromWindow(fg, 2)          # MONITOR_DEFAULTTONEAREST
+            if not mon:
+                return False
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not _u32.GetMonitorInfoW(mon, ctypes.byref(info)):
+                return False
+            mr = info.rcMonitor
+            return (left <= mr.left and top <= mr.top
+                    and right >= mr.right and bottom >= mr.bottom)
+        except Exception:
+            return False
 
     def window_stage_start():
         """Snapshot the desktop, then minimise every open app (the console included),
@@ -430,15 +632,10 @@ if IS_WIN:
             # The chosen work window remains visible and above every other app.
             window_minimize()                 # keep the HUD from covering the result
             _force_foreground(target)
-            if SETTINGS.get("show_island_when_minimized", True):
-                island_show()
-            else:
-                island_hide()
         else:
-            # THURSDAY is the selected final window: restore it and keep the
-            # Dynamic Island hidden because it is no longer needed.
+            # THURSDAY is the selected final window: restore it. The notch
+            # popup looks after itself through the hover/task watcher.
             window_restore()
-            island_hide()
         WM["new"] = []; WM["pre"] = set()
 else:
     def apply_on_top(flag=None): pass
@@ -447,40 +644,472 @@ else:
     def window_track_new():    pass
     def window_stage_end(*_args): window_restore()
 
-def island_show():
-    if not SETTINGS.get("show_island_when_minimized", True):
-        return
-    w = ISLAND["win"]
-    if w:
+def island_show(force=False):
+    """Show the island window WITHOUT stealing focus (SW_SHOWNOACTIVATE).
+
+    The window is revealed at its current layout (normally the thin collapsed
+    sliver); island_open_popup() then tweens it down into the full popup.
+    """
+    with _ISLAND_LOCK:
+        w = ISLAND["win"]
+        if not w:
+            return
+        hwnd = _island_hwnd() if IS_WIN else 0
+        if IS_WIN and not hwnd:
+            # The native handle is not ready yet: leave "shown" False so the
+            # next watcher tick retries.
+            return
+        if ISLAND_STATE["shown"] and (not IS_WIN or _u32.IsWindowVisible(hwnd)):
+            return
         try:
-            w.show()
-            if not ISLAND_STATE["shown"]:
-                ISLAND_STATE["shown"] = True
-                emit("island", state="minimized" if ISLAND_STATE["last_minimized"] else "task")
-        except Exception: pass
+            # Snap (no animation) to the sliver before the window appears.
+            island_layout(ISLAND_STATE.get("layout") or "collapsed", animate=False)
+            if IS_WIN:
+                _u32.ShowWindow(hwnd, 4)          # SW_SHOWNOACTIVATE
+                island_round_corners(hwnd)
+            else:
+                w.show()
+            ISLAND_STATE["shown"] = True
+            ISLAND_STATE["shown_at"] = time.time()
+            ISLAND_STATE["closing"] = False
+            state = "task" if BUSY["flag"] else (
+                "minimized" if ISLAND_STATE["last_minimized"] else "ready")
+            emit("island", state=state)
+        except Exception:
+            LOG.exception("could not show the island")
+
+
+def _island_hide_locked():
+    """Hide the native window immediately. Caller holds _ISLAND_LOCK."""
+    w = ISLAND["win"]
+    if not w or not ISLAND_STATE["shown"]:
+        return
+    try:
+        # Cancel any tween; the next reveal snaps the sliver before showing.
+        _ISLAND_ANIM["gen"] += 1
+        ISLAND_STATE["animating"] = False
+        ISLAND_STATE["closing"] = False
+        if IS_WIN:
+            hwnd = _island_hwnd()
+            if hwnd:
+                _u32.ShowWindow(hwnd, 0)      # SW_HIDE
+            else:
+                w.hide()
+        else:
+            w.hide()
+        ISLAND_STATE["shown"] = False
+        ISLAND_STATE["hidden_at"] = time.time()
+        ISLAND_STATE["layout"] = "collapsed"
+        ISLAND_STATE["applied"] = "collapsed"
+    except Exception:
+        LOG.exception("could not hide the island")
+
 
 def island_hide():
-    w = ISLAND["win"]
-    if w:
+    with _ISLAND_LOCK:
+        _island_hide_locked()
+
+
+def island_open_popup():
+    """Reveal the hidden notch as a small popup unfolding from the top edge."""
+    with _ISLAND_LOCK:
+        closing = bool(ISLAND_STATE.get("closing"))
+        shown = bool(ISLAND_STATE["shown"])
+        ISLAND_STATE["closing"] = False
+    if not shown or closing:
+        if not shown:
+            # Snap to the thin sliver while still hidden, reveal it without
+            # taking focus, then let the tween grow it into the panel.
+            island_layout("collapsed", animate=False)
+            island_show()
+        elif closing:
+            # Re-entered while folding away: grow straight back from the
+            # current (partially collapsed) rect.
+            ISLAND_STATE["closing"] = False
+    if not ISLAND_STATE["shown"]:
+        return
+    island_layout("expanded", animate=True)
+
+
+def _island_finish_close():
+    with _ISLAND_LOCK:
+        if not ISLAND_STATE.get("closing"):
+            return
+        _island_hide_locked()
+
+
+def island_close_popup():
+    """Fold the popup back up, then hide the window when the tween ends."""
+    with _ISLAND_LOCK:
+        if not ISLAND_STATE["shown"] or ISLAND_STATE.get("closing"):
+            return
+        ISLAND_STATE["closing"] = True
+        already_sliver = (ISLAND_STATE.get("layout") == "collapsed"
+                          and not ISLAND_STATE.get("animating"))
+    if already_sliver:
+        _island_finish_close()
+        return
+    island_layout("collapsed", animate=True)
+    timer = threading.Timer(ISLAND_ANIM_MS["collapsed"] / 1000.0 + 0.05,
+                            _island_finish_close)
+    timer.daemon = True
+    timer.start()
+
+
+def island_dismiss():
+    """Close the popup explicitly (close button / Escape / hotkey off).
+
+    Unpins the notch and latches it hidden until the pointer leaves the hot
+    zone, so it cannot bounce straight back open under a resting cursor.
+    """
+    with _ISLAND_LOCK:
+        ISLAND_STATE["dismissed"] = True
+        ISLAND_STATE["linger_until"] = 0.0
+    was_pinned = bool(SETTINGS.get("island_pinned", False))
+    if was_pinned:
+        SETTINGS["island_pinned"] = False
+        save_settings(SETTINGS)
+        emit("island_ui", action="pin", on=False)
+    emit("island_ui", action="collapse")
+    return {"ok": True, "pinned": False}
+
+
+def _set_window_rect(hwnd, rect):
+    if not IS_WIN:
+        return
+    x, y, w, h = (int(v) for v in rect)
+    _u32.SetWindowPos(hwnd, None, x, y, w, h,
+                      0x0004 | 0x0010 | 0x0200)  # NOZORDER | NOACTIVATE | NOOWNERZORDER
+
+
+def _island_rect_ltrb(rect):
+    x, y, w, h = (int(v) for v in rect)
+    return (x, y, x + w, y + h)
+
+
+def _island_ensure_anim_thread():
+    """Start the single background thread that drives island geometry tweens."""
+    thread = _ISLAND_ANIM.get("thread")
+    if thread is not None and thread.is_alive():
+        return
+    thread = threading.Thread(target=_island_anim_loop, name="island-anim", daemon=True)
+    _ISLAND_ANIM["thread"] = thread
+    thread.start()
+
+
+def _island_anim_loop():
+    wake = _ISLAND_ANIM["wake"]
+    while True:
+        wake.wait()
+        wake.clear()
         try:
-            w.hide()
-            ISLAND_STATE["shown"] = False
-        except Exception: pass
+            _island_anim_run()
+        except Exception:
+            LOG.exception("island animation failed")
+            with _ISLAND_LOCK:
+                _ISLAND_ANIM["busy"] = False
+                ISLAND_STATE["animating"] = False
+
+
+def _island_anim_run():
+    """Tween the native window between the top sliver and the popup panel.
+
+    - Only one tween runs at a time; newer requests supersede older ones from
+      the window's *current* real rect, so rapid hover/click/Escape cycles stay
+      smooth and can never leave the window at a half-way size.
+    - If the window is hidden (or never shown), layout changes snap instead:
+      the page is never resized while WebView2 is still initialising.
+    - The final SetWindowPos always lands on the exact target rect so the
+      composer keeps a stable hit-test surface once the panel is open.
+    """
+    with _ISLAND_LOCK:
+        if _ISLAND_ANIM["busy"] or not ISLAND_STATE["shown"]:
+            return
+        _ISLAND_ANIM["busy"] = True
+    try:
+        while True:
+            with _ISLAND_LOCK:
+                hwnd = _island_hwnd()
+                if not ISLAND_STATE["shown"] or not hwnd:
+                    ISLAND_STATE["animating"] = False
+                    return
+                want = ISLAND_STATE.get("layout") or "collapsed"
+                gen = _ISLAND_ANIM["gen"]
+                target = _island_physical_rect(want, hwnd)
+                l, t, r, b = _window_rect(hwnd)
+                current = (l, t, max(1, r - l), max(1, b - t))
+                if current == target:
+                    ISLAND_STATE["applied"] = want
+                    ISLAND_STATE["animating"] = False
+                    return
+                duration = ISLAND_ANIM_MS.get(want, 260) / 1000.0
+                ISLAND_STATE["animating"] = True
+            t0 = time.perf_counter()
+            next_frame = t0 + (1.0 / 60.0)
+            aborted = False
+            while True:
+                with _ISLAND_LOCK:
+                    if (_ISLAND_ANIM["gen"] != gen
+                            or not ISLAND_STATE["shown"]
+                            or ISLAND_STATE.get("layout") != want):
+                        aborted = True
+                        break
+                now = time.perf_counter()
+                p = min(1.0, (now - t0) / duration)
+                ease = 1.0 - (1.0 - p) ** 3          # easeOutCubic
+                if p >= 1.0:
+                    rect = target
+                else:
+                    rect = tuple(int(round(current[i] + (target[i] - current[i]) * ease))
+                                 for i in range(4))
+                _set_window_rect(hwnd, rect)
+                if p >= 1.0:
+                    break
+                delay = next_frame - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                next_frame += 1.0 / 60.0
+            if aborted:
+                continue
+            with _ISLAND_LOCK:
+                if _ISLAND_ANIM["gen"] == gen and ISLAND_STATE.get("layout") == want:
+                    _set_window_rect(hwnd, target)
+                    ISLAND_STATE["applied"] = want
+                    ISLAND_STATE["animating"] = False
+                    return
+    finally:
+        with _ISLAND_LOCK:
+            _ISLAND_ANIM["busy"] = False
+
+
+def island_layout(state, animate=True):
+    """Dock/resize the island window for its hidden sliver or expanded popup.
+
+    Geometry is computed in physical pixels (see _island_physical_rect). When
+    the window is visible the change is tweened by a single background worker;
+    while hidden or when animation is disabled the rect is applied at once so
+    the first visible frame and the input area are always exact.
+    """
+    state = "expanded" if state == "expanded" else "collapsed"
+    lw, lh = ISLAND_SIZES.get(state, ISLAND_SIZES["collapsed"])
+    with _ISLAND_LOCK:
+        prev = ISLAND_STATE.get("layout") or "collapsed"
+        ISLAND_STATE["layout"] = state
+        if not ISLAND["win"]:
+            ISLAND_STATE["applied"] = state
+            ISLAND_STATE["animating"] = False
+            return {"ok": True, "state": state, "size": [lw, lh]}
+        hwnd = _island_hwnd() if IS_WIN else 0
+        if IS_WIN and not hwnd:
+            return {"ok": False, "error": "island window not ready"}
+        if not IS_WIN:
+            ISLAND_STATE["applied"] = state
+            ISLAND_STATE["animating"] = False
+            return {"ok": True, "state": state, "size": [lw, lh]}
+        try:
+            target = _island_physical_rect(state, hwnd)
+            l, t, r, b = _window_rect(hwnd)
+            actual = (l, t, max(1, r - l), max(1, b - t))
+            if prev == state:
+                if animate and ISLAND_STATE["animating"]:
+                    return {"ok": True, "state": state, "size": [lw, lh]}
+                if actual == target and not ISLAND_STATE["animating"]:
+                    ISLAND_STATE["applied"] = state
+                    ISLAND_STATE["animating"] = False
+                    return {"ok": True, "state": state, "size": [lw, lh]}
+            # Every accepted change invalidates any older tween frame.
+            _ISLAND_ANIM["gen"] += 1
+            if animate and ISLAND_STATE["shown"]:
+                ISLAND_STATE["animating"] = True
+                _island_ensure_anim_thread()
+                _ISLAND_ANIM["wake"].set()
+            else:
+                _set_window_rect(hwnd, target)
+                ISLAND_STATE["applied"] = state
+                ISLAND_STATE["animating"] = False
+            island_round_corners(hwnd)
+        except Exception:
+            LOG.exception("could not resize the island window")
+            ISLAND_STATE["animating"] = False
+            return {"ok": False, "error": "resize failed"}
+        return {"ok": True, "state": state, "size": [lw, lh]}
+
+
+def _reconcile_island_geometry():
+    """Repair drift after a DPI/resolution change (never during a tween)."""
+    if not IS_WIN:
+        return
+    with _ISLAND_LOCK:
+        if not ISLAND_STATE["shown"] or ISLAND_STATE["animating"]:
+            return
+        hwnd = _island_hwnd()
+        if not hwnd:
+            return
+        state = ISLAND_STATE.get("layout") or "collapsed"
+        target = _island_physical_rect(state, hwnd)
+        if _window_rect(hwnd) != _island_rect_ltrb(target):
+            _set_window_rect(hwnd, target)
+            ISLAND_STATE["applied"] = state
+
+
+def island_round_corners(hwnd=None):
+    """Give the island the native rounded-window silhouette (Windows 11 DWM).
+
+    Unlike a window region, DWM's corner rounding also clips the WebView2
+    surface, so the page can fill the window without any square background
+    showing through. On older Windows the call is a no-op.
+    """
+    if not IS_WIN:
+        return
+    hwnd = hwnd or _island_hwnd()
+    if not hwnd:
+        return
+    try:
+        pref = ctypes.c_int(2)   # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))  # DWMWA_WINDOW_CORNER_PREFERENCE
+    except Exception:
+        LOG.exception("could not round the island window")
+
+def _island_cursor_pos():
+    if not IS_WIN:
+        return None
+    try:
+        pt = wintypes.POINT()
+        if _u32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    except Exception:
+        pass
+    return None
+
+
+def _island_trigger_hit(x, y, screen_w, scale):
+    """Pure hit-test for the top-centre hover hotspot (logical -> physical)."""
+    h = max(1, int(round(ISLAND_TRIGGER_H * scale)))
+    w = int(round(ISLAND_TRIGGER_W * scale))
+    return 0 <= y < h and abs(int(x) - int(screen_w) // 2) <= w // 2
+
+
+def _cursor_in_island_trigger():
+    """True when the pointer is inside the top-centre hover hotspot."""
+    pt = _island_cursor_pos()
+    if not pt:
+        return False
+    try:
+        scale = _island_scale()
+        screen_w = int(_u32.GetSystemMetrics(0))
+        return _island_trigger_hit(pt[0], pt[1], screen_w, scale)
+    except Exception:
+        return False
+
+
+def _cursor_over_island():
+    """True when the mouse is inside the *visible* island window."""
+    if not IS_WIN:
+        return False
+    try:
+        if not ISLAND_STATE["shown"]:
+            return False
+        hwnd = _island_hwnd()
+        if not hwnd or not _u32.IsWindowVisible(hwnd):
+            return False
+        pt = _island_cursor_pos()
+        if not pt:
+            return False
+        l, t, r, b = _window_rect(hwnd)
+        return l <= pt[0] < r and t <= pt[1] < b
+    except Exception:
+        return False
 
 def window_state_loop():
-    """Keep the island synchronized with the native HUD minimized state."""
+    """Hover-driven visibility for the top-centre notch popup.
+
+    - Hidden by default. Hovering the thin hotspot at the top centre of the
+      screen unfolds the popup; moving the pointer out of it folds it away and
+      hides the window again.
+    - Pinned (pin button / Ctrl+Alt+Space) or a running task keeps it open
+      regardless of the pointer. A finished task lingers briefly so its result
+      can be read before the popup tucks itself away.
+    - `show_island_when_minimized` is the master switch for the hover hotspot;
+      tasks, pinning and the global shortcut still work when it is off.
+    """
     while True:
         try:
-            hwnd = _hud_hwnd() if IS_WIN else 0
-            minimized = bool(hwnd and _u32.IsIconic(hwnd))
-            ISLAND_STATE["last_minimized"] = minimized
-            if minimized and SETTINGS.get("show_island_when_minimized", True):
-                island_show()
-            elif (not minimized or not SETTINGS.get("show_island_when_minimized", True)) and not BUSY["flag"]:
-                island_hide()
+            now = time.time()
+            enabled = bool(SETTINGS.get("show_island_when_minimized", True))
+            pinned = bool(SETTINGS.get("island_pinned", False))
+            busy = bool(BUSY["flag"])
+            with _ISLAND_LOCK:
+                was_busy = bool(ISLAND_STATE.get("was_busy"))
+                ISLAND_STATE["was_busy"] = busy
+                if busy:
+                    if not was_busy:
+                        ISLAND_STATE["linger_until"] = 0.0
+                elif was_busy:
+                    ISLAND_STATE["linger_until"] = now + ISLAND_LINGER_S
+                linger = now < float(ISLAND_STATE.get("linger_until") or 0.0)
+                in_trigger = _cursor_in_island_trigger()
+                over = _cursor_over_island()
+                dismissed = bool(ISLAND_STATE.get("dismissed"))
+                if dismissed and not in_trigger and not over:
+                    ISLAND_STATE["dismissed"] = False
+                    dismissed = False
+            hover_active = enabled and not dismissed and (in_trigger or over)
+            wanted = bool(pinned or busy or hover_active or linger)
+            if wanted:
+                island_open_popup()
+            else:
+                island_close_popup()
+            if ISLAND_STATE["shown"]:
+                _reconcile_island_geometry()
+        except Exception:
+            LOG.exception("window state loop failed")
+        time.sleep(0.035)
+
+def _toggle_island_pin():
+    on = not SETTINGS.get("island_pinned", False)
+    SETTINGS["island_pinned"] = on
+    save_settings(SETTINGS)
+    with _ISLAND_LOCK:
+        ISLAND_STATE["dismissed"] = not on
+        if on:
+            ISLAND_STATE["linger_until"] = 0.0
+    if on:
+        emit("island_ui", action="pin", on=True)
+        island_open_popup()
+    else:
+        emit("island_ui", action="pin", on=False)
+        emit("island_ui", action="collapse")
+
+def hotkey_loop():
+    """Ctrl+Alt+Space opens/closes the island (Win32 RegisterHotKey, no dependency)."""
+    if not IS_WIN:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int,
+                                         wintypes.UINT, wintypes.UINT]
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        MOD_ALT, MOD_CONTROL, VK_SPACE = 0x1, 0x2, 0x20
+        if not user32.RegisterHotKey(None, 1, MOD_ALT | MOD_CONTROL, VK_SPACE):
+            LOG.warning("global hotkey Ctrl+Alt+Space is already in use")
+            return
+    except Exception:
+        LOG.exception("could not register the global hotkey")
+        return
+    try:
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312:            # WM_HOTKEY
+                try:
+                    _toggle_island_pin()
+                except Exception:
+                    LOG.exception("hotkey action failed")
+    finally:
+        try:
+            user32.UnregisterHotKey(None, 1)
         except Exception:
             pass
-        time.sleep(0.25)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def say(text):
@@ -501,12 +1130,24 @@ def Thursday_line(text, voice_on=True, mode=None):
     if voice_on: say(text)
 
 # ---------------------------------------------------------------- event bus
+# Screenshots never enter the event ring. They live in a single-slot buffer
+# that /api/frame serves, so /api/poll payloads stay small.
 EVENTS, EV_LOCK, EV_ID = [], threading.Lock(), {"n": 0}
+LAST_SHOT = {"b64": "", "id": 0, "lock": threading.Lock()}
 def emit(kind, **data):
+    if kind == "shot":
+        with LAST_SHOT["lock"]:
+            LAST_SHOT["b64"] = data.get("b64", "")
+            LAST_SHOT["id"] += 1
+        data = {"frame": LAST_SHOT["id"]}
     with EV_LOCK:
         EV_ID["n"] += 1
         EVENTS.append({"id": EV_ID["n"], "kind": kind, **data})
         if len(EVENTS) > 500: del EVENTS[:200]
+
+def latest_shot():
+    with LAST_SHOT["lock"]:
+        return {"b64": LAST_SHOT["b64"], "frame": LAST_SHOT["id"]}
 
 voice.set_hooks(lambda: emit("speaking", on=True), lambda: emit("speaking", on=False))
 
@@ -588,14 +1229,37 @@ def voice_model_choices():
 
 # ---------------------------------------------------------------- conversation memory
 HISTORY = []                                     # [(role, text)] shared by chat AND commands
+HISTORY_LOCK = threading.Lock()
+
+def _load_history():
+    try:
+        if os.path.exists(HISTORY_PATH):
+            with open(HISTORY_PATH, encoding="utf-8") as f:
+                rows = json.load(f)
+            return [(str(r[0]), str(r[1])) for r in rows if isinstance(r, (list, tuple)) and len(r) == 2][-12:]
+    except Exception:
+        LOG.exception("could not read chat history")
+    return []
 
 def remember(role, text):
-    HISTORY.append((role, str(text)[:600]))
-    del HISTORY[:-12]
+    with HISTORY_LOCK:
+        HISTORY.append((role, str(text)[:600]))
+        del HISTORY[:-12]
+        snapshot = list(HISTORY)
+    if SETTINGS.get("persist_history", True):
+        try:
+            with SETTINGS_LOCK:
+                secret_store.atomic_write_json(HISTORY_PATH, [list(r) for r in snapshot])
+        except Exception:
+            LOG.exception("could not save chat history")
 
 def history_prompt():
-    lines = [("User" if r == "user" else "Thursday") + ": " + t for r, t in HISTORY[-8:]]
+    with HISTORY_LOCK:
+        recent = HISTORY[-8:]
+    lines = [("User" if r == "user" else "Thursday") + ": " + t for r, t in recent]
     return "Conversation so far:\n" + "\n".join(lines) + "\n\nReply as Thursday to the last User message."
+
+HISTORY.extend(_load_history())
 
 def shot():
     with _SHOT_LOCK: return screenshot_b64()
@@ -822,9 +1486,11 @@ AUTO = {"abort": False}
 _VOICE_ERROR = {"text": "", "at": 0.0}
 
 def _voice_provider_ready():
-    """Check hosted STT before opening the microphone."""
+    """Check the speech backend before opening the microphone."""
     model_id = voice.stt_model()
     provider = str(model_id).split(":", 1)[0].lower()
+    if provider == "local":
+        return voice.local_engine_ready()
     if provider in ("groq", "deepseek", "openai") and provider not in KEYS:
         return False, (f"No {provider.title()} API key configured for speech-to-text. "
                        "Add it in Settings → API keys, then select the STT model again.")
@@ -906,7 +1572,7 @@ def handle_voice_command(text):
 def autolisten_loop():
     """Continuous mic windows; every recognized phrase is routed immediately."""
     while True:
-        text, aborted = "", False
+        text, aborted, started = "", False, False
         try:
             if voice.is_speaking():                      # never listen while Thursday is talking
                 time.sleep(0.3); continue
@@ -922,6 +1588,7 @@ def autolisten_loop():
                 _voice_task_error(why)
                 time.sleep(1); continue
             MIC["mode"] = "auto"
+            started = True
             emit("rec", on=True, auto=True)
             emit("status", text="LISTENING — speak naturally", color="#98c379")
             waited = 0.0
@@ -940,8 +1607,11 @@ def autolisten_loop():
         except Exception:
             text = ""
         finally:
-            emit("rec", on=False, auto=True)
-            if MIC["mode"] == "auto": MIC["mode"] = None
+            # Only report the end of a recording window that actually started;
+            # an idle disabled loop must not flood the event ring every 250 ms.
+            if started:
+                emit("rec", on=False, auto=True)
+                if MIC["mode"] == "auto": MIC["mode"] = None
         if aborted or not SETTINGS.get("autolisten", True):
             continue
         if text:
@@ -987,7 +1657,6 @@ def run_agent(goal):
         emit("alert", level="err", text="No AI provider configured")
         agent_line("I have no AI provider available, sir. Add a key in settings.")
         BUSY["flag"] = False; STOP["flag"] = False; emit("busy", on=False)
-        threading.Timer(1.5, island_hide).start()
         return
     try:
         emit("status", text="RUNNING", color="#FF4D00")
@@ -1044,6 +1713,11 @@ def run_agent(goal):
                     emit("alert", level="err", text=f"Unexpected error: {e}")
                     agent_line("I have hit an unexpected fault, sir."); return
 
+            if STOP["flag"]:
+                emit("log", msg="STOPPED by user.", cls="l-err")
+                emit("status", text="STOPPED", color="#e5c07b")
+                agent_line("Standing down, sir."); return
+
             contents.append(content)
             calls, sig = [], None
             for p in content.get("parts", []):
@@ -1062,48 +1736,58 @@ def run_agent(goal):
                 emit("status", text="EMPTY RESPONSE", color="#e5c07b")
                 agent_line("The model returned no action, sir. Rephrase and run again."); return
 
-            fc = calls[0]; name = fc["name"]; fargs = dict(fc.get("args", {}))
+            responses = []
+            for idx, fc in enumerate(calls):
+                name = fc["name"]; fargs = dict(fc.get("args", {}))
+                if idx >= 3:                      # keep the batch small and predictable
+                    responses.append({"function_response": {
+                        "name": name,
+                        "response": {"outcome": "error",
+                                     "result": "Batch limit: at most 3 tool calls per turn."}}})
+                    continue
 
-            # ---- DeepSeek cursor refinement (off by default) -----------
-            if (SETTINGS.get("cursor_ai", False)
-                    and name in ("move_mouse", "click", "double_click", "right_click")):
-                before = (fargs.get("x"), fargs.get("y"))
-                refined = aim(name, fargs, img_b64)
-                if (refined.get("x"), refined.get("y")) != before:
-                    fargs = refined
-                    emit("log", msg=f"[aim/deepseek] ({before[0]},{before[1]}) -> "
-                                    f"({fargs.get('x')},{fargs.get('y')})", cls="l-sys")
+                # ---- DeepSeek cursor refinement (off by default) -----------
+                if (SETTINGS.get("cursor_ai", False)
+                        and name in ("move_mouse", "click", "double_click", "right_click")):
+                    before = (fargs.get("x"), fargs.get("y"))
+                    refined = aim(name, fargs, img_b64)
+                    if (refined.get("x"), refined.get("y")) != before:
+                        fargs = refined
+                        emit("log", msg=f"[aim/deepseek] ({before[0]},{before[1]}) -> "
+                                        f"({fargs.get('x')},{fargs.get('y')})", cls="l-sys")
 
-            if name == "done":
-                summary = fargs.get("summary", "")
-                final_summary = summary
-                emit("log", msg=f"FINISHED: {summary}", cls="l-ok")
-                emit("status", text="DONE", color="#98c379")
-                emit("sfx", name="done")
-                remember("Thursday", f"[desktop task finished] {summary}")
-                agent_line(f"Task complete, sir. {summary}"[:220]); return
+                if name == "done":
+                    summary = fargs.get("summary", "")
+                    final_summary = summary
+                    emit("log", msg=f"FINISHED: {summary}", cls="l-ok")
+                    emit("status", text="DONE", color="#98c379")
+                    emit("sfx", name="done")
+                    remember("Thursday", f"[desktop task finished] {summary}")
+                    agent_line(f"Task complete, sir. {summary}"[:220]); return
 
-            if flagged(name, fargs) and not allow:
-                result = "SKIPPED (destructive — enable in Settings)"
-                emit("sfx", name="alert")
-                emit("log", msg=f"{name} -> {result}", cls="l-err")
-            else:
-                try:
-                    result = str(execute(name, fargs, dry, True))
-                    emit("log", msg=f"{name} -> {result}", cls="l-sys")
-                    window_track_new()               # did the agent just open a window?
-                except Exception as e:
-                    result = f"action failed: {e}"
+                if flagged(name, fargs) and not allow:
+                    result = "SKIPPED (destructive — enable in Settings)"
+                    emit("sfx", name="alert")
                     emit("log", msg=f"{name} -> {result}", cls="l-err")
+                else:
+                    try:
+                        result = str(execute(name, fargs, dry, True))
+                        emit("log", msg=f"{name} -> {result}", cls="l-sys")
+                        window_track_new()               # did the agent just open a window?
+                    except Exception as e:
+                        result = f"action failed: {e}"
+                        emit("log", msg=f"{name} -> {result}", cls="l-err")
 
-            resp = {"function_response": {"name": name,
-                    "response": {"outcome": "success", "result": result}}}
-            if sig: resp["thoughtSignature"] = sig
+                resp = {"function_response": {"name": name,
+                        "response": {"outcome": "success", "result": result}}}
+                if sig and not responses: resp["thoughtSignature"] = sig
+                responses.append(resp)
+
             after_img = shot()
-            contents.append({"role": "user", "parts": [
-                resp, {"inline_data": {"mime_type": "image/jpeg", "data": after_img}}]})
+            contents.append({"role": "user", "parts": responses + [
+                {"inline_data": {"mime_type": "image/jpeg", "data": after_img}}]})
             emit("shot", b64=after_img)
-            time.sleep(1.0)
+            time.sleep(0.6)
 
         if unlimited:
             emit("log", msg=f"Stopped — safety cap of {hard_cap} steps reached.", cls="l-err")
@@ -1116,7 +1800,10 @@ def run_agent(goal):
             agent_line("I reached the step limit, sir. Raise it in settings and run again.")
     finally:
         # ── STAGE 3 — restore and let the task model choose the final window ──
-        window_stage_end(model, goal, final_summary)
+        try:
+            window_stage_end(model, goal, final_summary)
+        except Exception:
+            LOG.exception("window restore failed")
         BUSY["flag"] = False; STOP["flag"] = False
         emit("busy", on=False)
 
@@ -1140,6 +1827,28 @@ def emergency_watchdog():
         time.sleep(0.2)
 
 # ---------------------------------------------------------------- chat handler
+# One worker serialises chat turns so two quick messages can never race on
+# HISTORY, the provider or the TTS queue.
+CHAT_Q = queue.Queue()
+_CHAT_WORKER = {"started": False, "lock": threading.Lock()}
+
+def _chat_worker():
+    while True:
+        text = CHAT_Q.get()
+        try:
+            handle_chat(text, remembered=True)
+        except Exception:
+            LOG.exception("chat worker failed on %r", text[:120])
+        finally:
+            CHAT_Q.task_done()
+
+def enqueue_chat(text):
+    with _CHAT_WORKER["lock"]:
+        if not _CHAT_WORKER["started"]:
+            _CHAT_WORKER["started"] = True
+            threading.Thread(target=_chat_worker, name="chat-worker", daemon=True).start()
+    CHAT_Q.put(text)
+
 CHAT_PERSONA = ("You are Thursday, a witty, concise, slightly British AI assistant. "
                 "Your replies are read aloud, so write plain spoken sentences: no markdown, no lists, "
                 "no emojis, no web addresses. Answer in 1-5 short sentences unless detail is required. "
@@ -1147,17 +1856,17 @@ CHAT_PERSONA = ("You are Thursday, a witty, concise, slightly British AI assista
                 "(open apps, click, type). If they seem to want that but asked as a question, say so in "
                 "one sentence and suggest they phrase it as an order, for example 'open notepad'.")
 
-def handle_chat(text):
+def handle_chat(text, remembered=False):
     try:
-        _handle_chat(text)
+        _handle_chat(text, remembered)
     except Exception as e:
         # chat faults are caught and displayed immediately (spoken only if speak_errors is on)
         emit("alert", level="err", text=f"Internal error: {str(e)[:160]}")
         emit("log", msg=f"[error] chat: {type(e).__name__}: {e}", cls="l-err")
         emit("status", text="ERROR", color="#e5735f")
 
-def _handle_chat(text):
-    if not HISTORY or HISTORY[-1] != ("user", text[:600]):
+def _handle_chat(text, remembered=False):
+    if not remembered and (not HISTORY or HISTORY[-1] != ("user", text[:600])):
         remember("user", text)
     def reply_with(t):
         remember("Thursday", t); Thursday_line(t, mode="chat")
@@ -1277,7 +1986,7 @@ def _process_input(text, source="typed", forced=None):
         remember("user", f"[command] {clean}")
         return start_agent_goal(clean)
     remember("user", clean)
-    threading.Thread(target=handle_chat, args=(clean,), daemon=True).start()
+    enqueue_chat(clean)
     return True
 
 # ---------------------------------------------------------------- shared goal entry
@@ -1300,29 +2009,15 @@ def start_agent_goal(goal):
         Thursday_line("I am already running a task, sir. Press STOP first.")
         return False
     BUSY["flag"] = True; STOP["flag"] = False
-    island_show()
+    island_open_popup()
     emit("busy", on=True)
     threading.Thread(target=run_agent, args=(goal,), daemon=True).start()
     return True
 
 # ---------------------------------------------------------------- API keys from settings.json
-def _write_env_key(env_name, key):
-    """Persist a key into the project-root .env (creates or replaces its line)."""
-    try:
-        p = os.path.join(HERE, ".env")
-        lines = []
-        if os.path.exists(p):
-            lines = [l for l in open(p, encoding="utf-8").read().splitlines()
-                     if l.strip() and not l.strip().upper().startswith(env_name + "=")]
-        lines.append(f"{env_name}={key}")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-    except Exception as e:
-        emit("log", msg=f"[keys] could not write .env: {e}", cls="l-err")
-
 def _apply_key_fallbacks():
-    """Keys saved in settings.json fill in when .env has none — settings.json is the memory
-    for ALL features, keys included."""
+    """Keys saved in settings.json fill in when .env has none. settings.json is
+    DPAPI-protected on disk and never exposed through the HTTP API."""
     for prov, d in PROVIDERS.items():
         if prov == "local":
             continue  # configure_local() enables this provider only when a model is set
@@ -1337,10 +2032,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
 
-    def _bytes(self, code, ctype, body):
+    def _bytes(self, code, ctype, body, extra=None):
         self.send_response(code); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store"); self.end_headers()
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
         self.wfile.write(body)
 
     def _json(self, obj, code=200):
@@ -1350,30 +2048,110 @@ class Handler(http.server.BaseHTTPRequestHandler):
         p = os.path.join(UI_DIR, name)
         if not os.path.isfile(p):
             return self._bytes(404, "text/plain", f"missing ui/{name}".encode())
-        self._bytes(200, CTYPES.get(os.path.splitext(name)[1], "application/octet-stream"),
-                    open(p, "rb").read())
+        ctype = CTYPES.get(os.path.splitext(name)[1], "application/octet-stream")
+        if name.endswith(".html"):
+            # Inject the per-run API token so only pages served by Thursday
+            # (never a random web page) can call the mutating local API.
+            text = open(p, encoding="utf-8").read()
+            meta = f'<meta name="thursday-token" content="{html.escape(API_TOKEN)}">'
+            text = text.replace("</head>", meta + "\n</head>", 1) if "</head>" in text else meta + text
+            if name == "island.html":
+                # Paint the very first frame in the saved theme (no light flash
+                # before island.js syncs with /api/ping).
+                theme = SETTINGS.get("theme", "arc")
+                if theme not in THEMES:
+                    theme = "arc"
+                text = text.replace('<body data-theme="arc">',
+                                    f'<body data-theme="{theme}">', 1)
+            return self._bytes(200, ctype, text.encode("utf-8"))
+        self._bytes(200, ctype, open(p, "rb").read())
+
+    # ── request validation ────────────────────────────────────────────────
+    def _port(self):
+        return self.server.server_address[1]
+
+    def _host_ok(self):
+        """Reject foreign Host headers (DNS-rebinding defence)."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in {f"127.0.0.1:{self._port()}", f"localhost:{self._port()}"}
+
+    def _origin_ok(self):
+        """Only Thursday's own pages may call the API from a browser."""
+        allowed = {f"http://127.0.0.1:{self._port()}", f"http://localhost:{self._port()}"}
+        origin = (self.headers.get("Origin") or "").rstrip("/").lower()
+        if origin and origin not in allowed:
+            return False
+        site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if site and site not in ("same-origin", "none"):
+            return False
+        return True
+
+    def _token_ok(self):
+        given = self.headers.get("X-Thursday-Token") or ""
+        return secrets.compare_digest(given.encode("utf-8", "ignore"), API_TOKEN.encode("ascii"))
+
+    def _api_guard(self):
+        """Validate Host + token for every /api request. Returns True when allowed."""
+        if not self._host_ok():
+            self._json({"ok": False, "error": "invalid host"}, 403); return False
+        if not self._token_ok():
+            self._json({"ok": False, "error": "missing or invalid API token"}, 401); return False
+        return True
 
     def do_GET(self):
+        try:
+            return self._do_GET()
+        except Exception:
+            LOG.exception("GET %s failed", self.path)
+            try: self._json({"ok": False, "error": "internal server error"}, 500)
+            except Exception: pass
+
+    def _do_GET(self):
         parsed = urlparse(self.path); path = parsed.path
+        if not self._host_ok():
+            return self._json({"ok": False, "error": "invalid host"}, 403)
         # UI files are called Thursday.html / Thursday.css / Thursday.js (old names still served)
         if path == "/island": return self._file("island.html")
         if path == "/island.css": return self._file("island.css")
         if path == "/island.js": return self._file("island.js")
+        if path == "/orb-engine.js": return self._file("orb-engine.js")
+        if path == "/orb.js": return self._file("orb.js")
         if path in ("/", "/index.html", "/Thursday.html"): return self._file("Thursday.html")
         if path in ("/Thursday.css", "/style.css"): return self._file("Thursday.css")
         if path in ("/Thursday.js", "/app.js"):     return self._file("Thursday.js")
+        if path == "/three.min.js":                 return self._file("three.min.js")
+        if path.startswith("/api/") and not self._api_guard():
+            return
         if path == "/api/ping":
             if not HUD_SEEN["flag"]:
                 HUD_SEEN["flag"] = True
-                print("[server] HUD CONNECTED ✓")
+                print("[server] HUD CONNECTED OK")
                 greet_once()
-            return self._json({"ok": True, "models": ALL_MODELS, "voice": voice_engine_name(),
+            return self._json({"ok": True, "version": APP_VERSION, "models": ALL_MODELS,
+                               "voice": voice_engine_name(),
                                "voice_models": voice_model_choices(),
                                "providers": {p: (p in KEYS) for p in PROVIDERS},
-                               "settings": SETTINGS, "internet": ONLINE["internet"],
+                               "settings": public_settings(), "internet": ONLINE["internet"],
+                               "busy": bool(BUSY["flag"]),
+                               "island": {"shown": bool(ISLAND_STATE["shown"]),
+                                          "layout": ISLAND_STATE.get("layout") or "collapsed"},
                                "settings_path": SETTINGS_PATH, "user": os.environ.get("USERNAME", "user")})
+        if path == "/api/frame":
+            return self._json({"ok": True, **latest_shot()})
+        if path == "/api/diagnostics":
+            try:
+                with open(thursday_log_path(), encoding="utf-8", errors="replace") as f:
+                    log_tail = f.read()[-4000:]
+            except Exception:
+                log_tail = ""
+            return self._json({"ok": True, "version": APP_VERSION, "python": sys.version,
+                               "settings_path": SETTINGS_PATH, "log_path": thursday_log_path(),
+                               "providers": sorted(KEYS), "models": ALL_MODELS,
+                               "internet": ONLINE["internet"], "log_tail": log_tail})
         if path == "/api/voices":
             return self._json({"ok": True, "voices": voice.list_local_voices()})
+        if path == "/api/mics":
+            return self._json({"ok": True, "mics": voice.list_microphones()})
         if path == "/api/library":
             return self._json(local_brain.library_snapshot())
         if path == "/api/poll":
@@ -1390,10 +2168,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._bytes(404, "text/plain", b"not found")
 
     def do_POST(self):
+        try:
+            return self._do_POST()
+        except Exception:
+            LOG.exception("POST %s failed", self.path)
+            try: self._json({"ok": False, "error": "internal server error"}, 500)
+            except Exception: pass
+
+    def _do_POST(self):
         path = urlparse(self.path).path
+        if not self._host_ok():
+            return self._json({"ok": False, "error": "invalid host"}, 403)
+        if not self._api_guard():
+            return
+        if not self._origin_ok():
+            return self._json({"ok": False, "error": "cross-origin request refused"}, 403)
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self._json({"ok": False, "error": "Content-Type must be application/json"}, 415)
         try:
             n = int(self.headers.get("Content-Length", 0))
+            if n < 0 or n > 5_000_000:
+                return self._json({"ok": False, "error": "request body too large"}, 413)
             data = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+            if not isinstance(data, dict):
+                raise ValueError("body must be a JSON object")
         except Exception:
             return self._json({"ok": False, "error": "bad request body"}, 400)
 
@@ -1416,6 +2215,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             voice.stop_speaking()
             emit("log", msg="STOP requested.", cls="l-err")
             return self._json({"ok": True})
+        if path == "/api/history/clear":
+            with HISTORY_LOCK:
+                HISTORY.clear()
+            try:
+                if os.path.exists(HISTORY_PATH):
+                    os.remove(HISTORY_PATH)
+            except OSError:
+                LOG.exception("could not remove chat history file")
+            return self._json({"ok": True})
         if path == "/api/greet":
             return self._json({"ok": True, "text": greet_once()})
         if path == "/api/tts":
@@ -1428,17 +2236,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             emit("log", msg=f"[window] always-on-top "
                             f"{'ON — pinned above everything' if SETTINGS['always_on_top'] else 'OFF — alt-tab freely'}",
                  cls="l-sys")
-            return self._json({"ok": True, "settings": SETTINGS})
+            return self._json({"ok": True, "settings": public_settings()})
         if path == "/api/window/min":
             window_minimize(); return self._json({"ok": True})
         if path == "/api/window/focus":
             window_restore(); return self._json({"ok": True})
+        if path == "/api/island/layout":
+            state = "expanded" if data.get("state") == "expanded" else "collapsed"
+            return self._json(island_layout(state, animate=bool(data.get("animate", True))))
+        if path == "/api/island/dismiss":
+            return self._json(island_dismiss())
         if path == "/api/settings":
-            if any(k in data for k in ("local_base_url", "local_model", "local_api_key")):
-                configure_local(data.get("local_base_url", SETTINGS.get("local_base_url")),
-                                data.get("local_model", SETTINGS.get("local_model")),
-                                data.get("local_api_key", SETTINGS.get("local_api_key", "local")))
+            old_theme = SETTINGS.get("theme")
+            old_pinned = bool(SETTINGS.get("island_pinned", False))
             new = {k: data[k] for k in DEFAULT_SETTINGS if k in data}
+            # A masked secret means "keep the stored value"; "" explicitly clears it.
+            for k, v in list(new.items()):
+                if secret_store.is_secret_field(k) and secret_store.is_mask(v):
+                    del new[k]
+            if any(k in new for k in ("local_base_url", "local_model", "local_api_key")):
+                configure_local(new.get("local_base_url", SETTINGS.get("local_base_url")),
+                                new.get("local_model", SETTINGS.get("local_model")),
+                                new.get("local_api_key", SETTINGS.get("local_api_key", "local")))
+                refresh_local_models()
             if "theme" in new and new["theme"] not in THEMES:
                 new["theme"] = DEFAULT_SETTINGS["theme"]
             if "steps" in new:                                 # accept 0 = unlimited
@@ -1457,18 +2277,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     new["voice_model"] = "local:windows"
             SETTINGS.update(new)
             if "always_on_top" in new: apply_on_top(SETTINGS["always_on_top"])
+            if "island_pinned" in new:
+                pinned = bool(SETTINGS["island_pinned"])
+                # Only broadcast a real change. Echoing every save back to the
+                # island is what used to create a settings/collapse feedback loop.
+                if pinned != old_pinned:
+                    if pinned:
+                        with _ISLAND_LOCK:
+                            ISLAND_STATE["dismissed"] = False
+                            ISLAND_STATE["linger_until"] = 0.0
+                    emit("island_ui", action="pin", on=pinned)
+            if "theme" in new and SETTINGS.get("theme") != old_theme:
+                emit("theme", theme=SETTINGS["theme"])
             if "tts_voice_local" in new: voice.set_local_voice(SETTINGS.get("tts_voice_local", ""))
+            if "mic_device" in new: voice.set_mic_device(SETTINGS.get("mic_device", ""))
             if "voice_model" in new: voice.set_stt_model(SETTINGS.get("voice_model", "local:windows"))
-            if "show_island_when_minimized" in new:
-                if SETTINGS["show_island_when_minimized"] and (BUSY["flag"] or ISLAND_STATE["last_minimized"]):
-                    island_show()
-                else:
-                    island_hide()
+            # Visibility for show_island_when_minimized is reconciled by
+            # window_state_loop on its next tick instead of hiding/showing here
+            # (a save containing the unchanged flag must never hide the island).
             _TTS.update(fails=0, off_until=0.0, warned=False)     # retry the API voice after a settings change
             local_brain.set_profile(SETTINGS)                    # user info -> e-mail brain
             save_settings(SETTINGS)
-            emit("log", msg=f"settings saved: {SETTINGS}", cls="l-sys")
-            return self._json({"ok": True, "settings": SETTINGS, "models": ALL_MODELS,
+            emit("log", msg=f"settings saved: {public_settings()}", cls="l-sys")
+            return self._json({"ok": True, "settings": public_settings(), "models": ALL_MODELS,
                                "voice_models": voice_model_choices(),
                                "providers": {p: (p in KEYS) for p in PROVIDERS}})
         if path == "/api/local/test":
@@ -1491,7 +2322,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          {str(x.get("id", "")) for x in payload.get("data", [])})
                 if names and model not in names:
                     return self._json({"ok": False, "error": f"Connected, but model '{model}' was not listed. Available: {', '.join(sorted(names))}"}, 400)
-                return self._json({"ok": True, "model": model, "message": f"Connected to the local server. Using {model}."})
+                refresh_local_models()
+                return self._json({"ok": True, "model": model, "models": ALL_MODELS,
+                                   "message": f"Connected to the local server. Using {model}."})
             except requests.RequestException as e:
                 return self._json({"ok": False, "error": f"Could not reach {base}: {e}"}, 502)
             except (ValueError, KeyError) as e:
@@ -1512,19 +2345,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 emit("status", text="LISTENING — speak naturally", color="#98c379")
             save_settings(SETTINGS)
-            return self._json({"ok": True, "settings": SETTINGS})
+            return self._json({"ok": True, "settings": public_settings()})
         if path == "/api/browser":
             webbrowser.open(f"http://127.0.0.1:{self.server.server_address[1]}/")
             return self._json({"ok": True})
         if path == "/api/keys":
-            # API key pasted in Settings (e.g. Groq) — remembered in settings.json AND .env
+            # API key pasted in Settings. Stored only in settings.json, DPAPI-protected.
             prov = str(data.get("provider", "groq")).lower()
             key = str(data.get("key", "")).strip()
             if prov not in PROVIDERS:
                 return self._json({"ok": False, "error": "unknown provider"}, 400)
-            SETTINGS[f"{prov}_key"] = key
-            if key:
-                _write_env_key(PROVIDERS[prov]["env"], key)
+            if secret_store.is_mask(key):
+                key = SETTINGS.get(f"{prov}_key", "")
+            else:
+                SETTINGS[f"{prov}_key"] = key
             save_settings(SETTINGS)
             load_keys()
             _apply_key_fallbacks()
@@ -1592,7 +2426,10 @@ def main():
     load_keys()
     configure_local(SETTINGS.get("local_base_url"), SETTINGS.get("local_model"),
                     SETTINGS.get("local_api_key", "local"))
+    refresh_local_models()         # every model installed in Ollama becomes selectable
+    local_brain.start_reminder_service()   # reschedule saved reminders after a restart
     _apply_key_fallbacks()          # keys remembered in settings.json (e.g. Groq pasted in Settings)
+    print(f"[Thursday] version {APP_VERSION}")
     print(f"[Thursday] providers: {list(KEYS) or 'NONE — local commands only'}")
     print(f"[Thursday] chat   -> {pick_model('model_chat', 'chat')}")
     print(f"[Thursday] agent  -> {pick_model('model_agent', 'agent')}")
@@ -1623,6 +2460,7 @@ def main():
     threading.Thread(target=emergency_watchdog, daemon=True).start()
     threading.Thread(target=autolisten_loop, daemon=True).start()
     threading.Thread(target=window_state_loop, daemon=True).start()
+    threading.Thread(target=hotkey_loop, daemon=True).start()
     threading.Thread(target=net_watchdog, daemon=True).start()
     if SETTINGS.get("scan_on_start", True):
         # Thursday indexes every app + file on the device the moment it opens
@@ -1648,15 +2486,26 @@ def main():
                                     on_top=bool(SETTINGS.get("always_on_top", False)),
                                     background_color="#04080f", confirm_close=False)
         WIN["win"] = win                      # so run_agent / PIN can minimize/restore/pin it
+        # pywebview 6 scales width/height/x/y by the window DPI, so pass the
+        # logical rect here. island_show() snaps the exact physical rect with
+        # SetWindowPos before the window becomes visible; this keeps the
+        # initial hidden WebView2 viewport at the correct CSS size too.
+        _ix, _iy, _iw, _ih = _island_logical_rect("collapsed")
         ISLAND["win"] = webview.create_window(
             "THURSDAY TASK", f"http://127.0.0.1:{PORT}/island",
-            width=430, height=104, x=max(0, int((W - 430) / 2)), y=12,
+            width=_iw, height=_ih,
+            x=_ix, y=_iy,
+            min_size=(60, 20),          # allow the window to shrink to the pill
             on_top=True, frameless=True, resizable=False, hidden=True,
-            background_color="#050d12")
+            transparent=False,
+            background_color=ISLAND_THEME_BG.get(SETTINGS.get("theme"), "#fbfaf7"))
 
         def _on_hud_closed():
             STOP["flag"] = True
             voice.shutdown()
+            with _ISLAND_LOCK:
+                _ISLAND_ANIM["gen"] += 1
+                ISLAND_STATE["animating"] = False
             island = ISLAND["win"]
             if island:
                 try: island.destroy()

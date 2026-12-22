@@ -1,11 +1,9 @@
 .env
 settings.json
+chat_history.json
 __pycache__/
 *.py[cod]
-dist/
-build/
-dist/
-build/
-
+.pytest_cache/
+.venv/
 dist/
 build/
